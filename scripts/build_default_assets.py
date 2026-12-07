@@ -365,14 +365,6 @@ def generate_index_json(assets_dir, srmodels, text_font, emoji_collection, extra
     
     if extra_files:
         index_data["extra_files"] = extra_files
-
-    # 自定义待机背景图: 仅当 extra_files 含背景图时注入(避免影响其他板)
-    _bg = "standby_240x320.bin"
-    if extra_files and _bg in extra_files:
-        index_data["skin"] = {
-            "light": {"background_image": _bg, "text_color": "#ffffff", "background_color": "#000000"},
-            "dark": {"background_image": _bg, "text_color": "#ffffff", "background_color": "#000000"},
-        }
     
     if multinet_model_info:
         index_data["multinet_model"] = multinet_model_info
