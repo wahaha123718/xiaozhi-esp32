@@ -8,6 +8,14 @@ on:
         description: 'Comma separated board types to build (empty = all boards)'
         required: false
         default: ''
+      language:
+        description: 'Language code (e.g. zh-CN). Empty = per board default.'
+        required: false
+        default: ''
+      wake_word:
+        description: 'Wake word model (e.g. xiaoaitongxue). Empty = per language default.'
+        required: false
+        default: ''
   push:
     branches:
       - main
@@ -107,11 +115,19 @@ jobs:
           BOARD: ${{ matrix.board }}
           VARIANT: ${{ matrix.name }}
           BUILD_OPTIONS_JSON: ${{ toJSON(matrix.ci_build_options) }}
+          INPUT_LANGUAGE: ${{ inputs.language }}
+          INPUT_WAKE_WORD: ${{ inputs.wake_word }}
         run: |
           source "$IDF_PATH/export.sh"
           OPTIONS=()
           if [[ "$BUILD_OPTIONS_JSON" != "null" && -n "$BUILD_OPTIONS_JSON" ]]; then
             OPTIONS+=(--build-options-json "$BUILD_OPTIONS_JSON")
+          fi
+          if [[ -n "$INPUT_LANGUAGE" ]]; then
+            OPTIONS+=(--language "$INPUT_LANGUAGE")
+          fi
+          if [[ -n "$INPUT_WAKE_WORD" ]]; then
+            OPTIONS+=(--wake-word "$INPUT_WAKE_WORD")
           fi
           python scripts/build.py "$BOARD" --name "$VARIANT" "${OPTIONS[@]}"
 
