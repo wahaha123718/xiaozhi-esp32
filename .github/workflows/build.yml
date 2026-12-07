@@ -3,6 +3,11 @@ name: Build Boards
 on:
   # Manual runs exercise the full matrix, including CI-specific options.
   workflow_dispatch:
+    inputs:
+      boards:
+        description: 'Comma separated board types to build (empty = all boards)'
+        required: false
+        default: ''
   push:
     branches:
       - main
@@ -37,11 +42,24 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
+          BOARD_FILTER: ${{ inputs.boards }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           CHANGED_FILE="$RUNNER_TEMP/changed-files.txt"
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            git ls-files > "$CHANGED_FILE"
+            if [[ -n "$BOARD_FILTER" ]]; then
+              # Build only the requested board(s), fed as their config.json paths
+              # so the selector's longest-prefix board ownership picks them up.
+              : > "$CHANGED_FILE"
+              IFS=',' read -ra _BOARDS <<< "$BOARD_FILTER"
+              for _b in "${_BOARDS[@]}"; do
+                _b="$(echo "$_b" | xargs)"
+                [[ -z "$_b" ]] && continue
+                echo "main/boards/$_b/config.json" >> "$CHANGED_FILE"
+              done
+            else
+              git ls-files > "$CHANGED_FILE"
+            fi
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             # Checkout is the synthetic merge commit. Compare the PR branch
             # from its merge base, excluding unrelated updates on main.
