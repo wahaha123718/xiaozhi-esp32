@@ -5,8 +5,11 @@
         {
             "name": "bread-compact-wifi-lcd",
             "sdkconfig_append": [
-                "CONFIG_LCD_ST7789_240X320=y"
-            ]
+                "CONFIG_LCD_ILI9341_240X320=y"
+            ],
+            "build_options": {
+                "display_style": "wechat"
+            }
         }
     ]
 }
