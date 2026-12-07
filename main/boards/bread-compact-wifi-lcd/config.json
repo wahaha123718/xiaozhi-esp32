@@ -5,10 +5,15 @@
         {
             "name": "bread-compact-wifi-lcd",
             "sdkconfig_append": [
-                "CONFIG_LCD_ILI9341_240X320=y"
+                "CONFIG_LCD_ILI9341_240X320=y",
+                "CONFIG_WAKE_WORD_DISABLED=n",
+                "CONFIG_USE_ESP_WAKE_WORD=n",
+                "CONFIG_USE_AFE_WAKE_WORD=y",
+                "CONFIG_USE_CUSTOM_WAKE_WORD=n",
+                "CONFIG_SR_WN_WN9_XIAOAITONGXUE=y"
             ],
             "build_options": {
-                "display_style": "wechat"
+                "display_style": "default"
             }
         }
     ]
