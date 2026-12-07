@@ -8,7 +8,7 @@
                 "CONFIG_LCD_ILI9341_240X320=y"
             ],
             "build_options": {
-                "display_style": "default"
+                "display_style": "wechat"
             }
         }
     ]
