@@ -313,6 +313,11 @@ void MusicPlayer::PlayLoop(std::string url) {
         uint32_t avail = 0;  // 缓冲里还没被解码器吃掉的字节（一帧可能被 8K 边界切断）
         bool eos = false;
         int eof_guard = 0;
+        // 诊断：到底写进了多少样本、花了多少毫秒。用它算 I2S 真实消费速率，
+        // 比猜配置靠谱（声音快一倍就是这里的数字对不上设的采样率）。
+        int64_t diag_t0 = esp_timer_get_time();
+        long long diag_samples = 0;
+        int diag_blocks = 0;
         int stall = 0;
         while (!stop_requested_.load()) {
             if (paused_.load()) {
@@ -469,6 +474,17 @@ void MusicPlayer::PlayLoop(std::string url) {
             }
             codec->OutputData(pcm);
 
+            diag_samples += samples;
+            ++diag_blocks;
+            if ((diag_blocks % 100) == 0) {
+                int64_t el = (esp_timer_get_time() - diag_t0) / 1000;
+                if (el > 0) {
+                    ESP_LOGI(TAG,
+                             "rate check: %lld samples / %lld ms = %d/s (set %d Hz), block %d frames, %d ch",
+                             diag_samples, (long long)el,
+                             static_cast<int>(diag_samples * 1000 / el), rate, frames, channels);
+                }
+            }
             decoded_bytes_total += samples * static_cast<int>(sizeof(int16_t));
             if (rate > 0) {
                 position_ms_.store(decoded_bytes_total / (rate * 2 / 1000));

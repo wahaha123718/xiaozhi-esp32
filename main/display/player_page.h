@@ -38,6 +38,8 @@ private:
 
     bool visible_ = false;
     bool created_ = false;
+    int last_pos_ = -1;
+    int pos_stuck_ms_ = 0;
 };
 
 #endif  // PLAYER_PAGE_H

@@ -150,14 +150,38 @@ void PlayerPage::TimerCallback(lv_timer_t* timer) {
     if (self == nullptr) {
         return;
     }
-    bool active = MusicPlayer::GetInstance().active();
-    if (active && !self->visible_) {
+    auto& mp = MusicPlayer::GetInstance();
+    bool active = mp.active();
+
+    // 播放卡死兜底：进度 8 秒不动就认为这条播放链路挂了，主动收掉，
+    // 不然屏幕会一直钉在播放页，回不到待机也回不到对话（真机上出过）。
+    int pos = mp.position_ms();
+    if (active && !mp.paused()) {
+        if (pos == self->last_pos_) {
+            self->pos_stuck_ms_ += 350;
+        } else {
+            self->pos_stuck_ms_ = 0;
+        }
+        if (self->pos_stuck_ms_ > 8000) {
+            ESP_LOGW(TAG, "playback stuck at %d ms, stopping", pos);
+            mp.Stop();
+            self->pos_stuck_ms_ = 0;
+        }
+    } else {
+        self->pos_stuck_ms_ = 0;
+    }
+    self->last_pos_ = pos;
+
+    // 只有“在放歌 + 设备空闲”才占屏。用户一喊“小爱同学”，
+    // 立刻让位给聊天气泡，否则播放页会一直压在最前面，看着像回不去。
+    bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+    bool should_show = active && idle;
+    if (should_show && !self->visible_) {
         self->Show();
-    } else if (!active && self->visible_) {
+    } else if (!should_show && self->visible_) {
         self->Hide();
     }
     if (self->visible_) {
-        // 待机页随时可能被状态切换重新顶到最前面，这里每轮把它压下去
         if (self->root_ != nullptr) {
             lv_obj_move_foreground(self->root_);
         }
