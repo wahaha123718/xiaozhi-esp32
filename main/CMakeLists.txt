@@ -1234,6 +1234,7 @@ idf_component_register(SRCS ${SOURCES}
                         app_update
                         http_parser
                         esp_http_server
+                        esp_partition
                         spi_flash
                         mbedtls
                         console
