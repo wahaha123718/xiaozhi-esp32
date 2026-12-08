@@ -7,8 +7,8 @@
 #include <string>
 
 /**
- * 待机页：大号时间 + 日期星期 + 天气。
- * 覆盖在 lv_layer_top() 上，不影响原有聊天界面。
+ * 待机页：大号时间 + 日期星期 + 天气详情，覆盖在 lv_layer_top() 上。
+ * 中文字形来自固件内置的 simhei 子集字体（font_simhei_16 / font_simhei_20）。
  */
 class StandbyPage {
 public:
@@ -30,13 +30,19 @@ private:
     static void TimerCallback(lv_timer_t* timer);
     static void WeatherTaskEntry(void* arg);
     void WeatherLoop();
-    bool FetchWeather(std::string& city, std::string& text, std::string& temp);
+    bool FetchWeather(std::string& city, std::string& text, std::string& temp,
+                      std::string& humidity, std::string& wind, std::string& air);
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* time_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
     lv_obj_t* weather_label_ = nullptr;
     lv_obj_t* temp_label_ = nullptr;
+    lv_obj_t* city_label_ = nullptr;
+    lv_obj_t* humidity_label_ = nullptr;
+    lv_obj_t* wind_label_ = nullptr;
+    lv_obj_t* air_label_ = nullptr;
+    lv_obj_t* divider_ = nullptr;
     lv_timer_t* timer_ = nullptr;
 
     bool visible_ = false;
@@ -46,6 +52,9 @@ private:
     std::string pending_city_;
     std::string pending_text_;
     std::string pending_temp_;
+    std::string pending_humidity_;
+    std::string pending_wind_;
+    std::string pending_air_;
     bool weather_dirty_ = false;
 };
 
