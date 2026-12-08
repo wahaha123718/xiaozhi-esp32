@@ -12,6 +12,7 @@
 #include <time.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // 固件内置的中文子集字体（由 lv_font_conv 生成，见 font_simhei_*.c）
@@ -31,6 +32,13 @@ namespace {
 // 中国天气网镜像（免密钥）。城市代码存在设置里，默认 101271204 = 四川内江资中县，
 // 可以在手机网页上换，换完写入 NVS，断电不丢。
 constexpr const char* kWeatherHost = "http://t.weather.itboy.net/api/weather/city/";
+// 主源：中国天气网官方数据（d1.weather.com.cn），免密钥、纯 HTTP、支持全国所有区县代码。
+// 它要求带 Referer，否则返回 403。镜像站经常限流 403，所以把官方放第一位。
+constexpr const char* kD1Host = "http://d1.weather.com.cn";
+constexpr const char* kWeatherReferer = "http://www.weather.com.cn/";
+constexpr const char* kWeatherUa =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36";
 constexpr const char* kDefaultCityCode = "101271204";
 constexpr int kRefreshMinutes = 20;  // 成功后的刷新间隔
 constexpr int kRetryMinutes = 5;     // 失败后的重试间隔
@@ -80,6 +88,40 @@ std::string PickNumber(const char* raw) {
 const char* JsonString(cJSON* obj, const char* key) {
     cJSON* item = cJSON_GetObjectItem(obj, key);
     return cJSON_IsString(item) ? item->valuestring : nullptr;
+}
+
+// 官方接口返回的是 "var dataSK={...};" 这种 JS，取第一个 { 到最后一个 } 之间的内容
+bool ExtractJsonObject(const std::string& body, std::string& out) {
+    size_t begin = body.find('{');
+    size_t end = body.rfind('}');
+    if (begin == std::string::npos || end == std::string::npos || end <= begin) {
+        return false;
+    }
+    out = body.substr(begin, end - begin + 1);
+    return true;
+}
+
+// 空气质量指数转中文等级（和国标的六档一致）
+std::string AqiLabel(int aqi) {
+    if (aqi <= 0) {
+        return "";
+    }
+    if (aqi <= 50) {
+        return "优";
+    }
+    if (aqi <= 100) {
+        return "良";
+    }
+    if (aqi <= 150) {
+        return "轻度污染";
+    }
+    if (aqi <= 200) {
+        return "中度污染";
+    }
+    if (aqi <= 300) {
+        return "重度污染";
+    }
+    return "严重污染";
 }
 
 // 黑色描边：文字直接压在照片上，没有底色板，全靠这层描边保证可读
@@ -337,9 +379,19 @@ void StandbyPage::WeatherLoop() {
         std::string city, text, temp, range, humidity, wind, air;
         bool ok = FetchWeather(code, city, text, temp, range, humidity, wind, air);
         if (ok) {
+            // 屏幕上的城市名优先用用户选的（网页上保存的名字），接口名字只在没选时补上
+            std::string shown_city;
+            {
+                std::lock_guard<std::mutex> lock(city_mutex_);
+                shown_city = city_name_;
+                if (shown_city.empty()) {
+                    shown_city = city;
+                    city_name_ = city;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                pending_city_ = city;
+                pending_city_ = shown_city;
                 pending_text_ = text;
                 pending_temp_ = temp;
                 pending_range_ = range;
@@ -347,15 +399,6 @@ void StandbyPage::WeatherLoop() {
                 pending_wind_ = wind;
                 pending_air_ = air;
                 weather_dirty_ = true;
-            }
-            // 城市名以接口返回为准（用户只填了代码）
-            if (!city.empty()) {
-                std::lock_guard<std::mutex> lock(city_mutex_);
-                if (city != city_name_) {
-                    city_name_ = city;
-                    Settings settings("weather", true);
-                    settings.SetString("city_name", city);
-                }
             }
             ESP_LOGI(TAG, "weather: %s %s %s %s %s %s %s", city.c_str(), text.c_str(),
                      range.c_str(), temp.c_str(), humidity.c_str(), wind.c_str(), air.c_str());
@@ -425,9 +468,112 @@ std::string StandbyPage::CityName() const {
     return city_name_;
 }
 
+bool StandbyPage::HttpGet(const std::string& url, std::string& body) {
+    auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) {
+        return false;
+    }
+    auto http = network->CreateHttp(0);
+    if (http == nullptr) {
+        return false;
+    }
+    http->SetTimeout(10000);
+    http->SetHeader("User-Agent", kWeatherUa);
+    http->SetHeader("Referer", kWeatherReferer);
+
+    // 任何返回路径都必须 Close()，否则跑久了会漏 socket，设备会断网
+    if (auto opened = http->Open("GET", url); !opened) {
+        http->Close();
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    if (!status || *status != 200) {
+        http->Close();
+        return false;
+    }
+    body = http->ReadAll();
+    http->Close();
+    return !body.empty();
+}
+
+// 先问官方，官方不通再退到镜像，两个都失败才认为这次没取到
 bool StandbyPage::FetchWeather(const std::string& code, std::string& city, std::string& text,
                                std::string& temp, std::string& range, std::string& humidity,
                                std::string& wind, std::string& air) {
+    if (FetchOfficial(code, city, text, temp, range, humidity, wind, air)) {
+        return true;
+    }
+    ESP_LOGW(TAG, "official source failed, trying mirror");
+    return FetchLegacy(code, city, text, temp, range, humidity, wind, air);
+}
+
+bool StandbyPage::FetchOfficial(const std::string& code, std::string& city, std::string& text,
+                                std::string& temp, std::string& range, std::string& humidity,
+                                std::string& wind, std::string& air) {
+    std::string raw, json;
+
+    // 今天：最高/最低温、天气现象（"阴转多云"）、风向
+    if (!HttpGet(std::string(kD1Host) + "/dingzhi/" + code + ".html", raw) ||
+        !ExtractJsonObject(raw, json)) {
+        return false;
+    }
+    cJSON* root = cJSON_Parse(json.c_str());
+    if (root == nullptr) {
+        return false;
+    }
+    cJSON* info = cJSON_GetObjectItem(root, "weatherinfo");
+    if (!cJSON_IsObject(info)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    std::string hi = PickNumber(JsonString(info, "temp"));   // 形如 "11℃"
+    std::string lo = PickNumber(JsonString(info, "tempn"));  // 形如 "8℃"
+    if (const char* weather = JsonString(info, "weather")) {
+        text = weather;
+    }
+    if (const char* name = JsonString(info, "cityname")) {
+        city = name;
+    }
+    if (const char* wd = JsonString(info, "wd")) {
+        wind = wd;
+    }
+    if (!lo.empty() && !hi.empty()) {
+        range = lo + "~" + hi + "度";
+    }
+    cJSON_Delete(root);
+
+    // 实时：气温 / 湿度 / 风向风级 / 空气质量
+    if (HttpGet(std::string(kD1Host) + "/sk_2d/" + code + ".html", raw) &&
+        ExtractJsonObject(raw, json)) {
+        cJSON* sk = cJSON_Parse(json.c_str());
+        if (sk != nullptr) {
+            if (const char* t = JsonString(sk, "temp")) {
+                temp = t;
+            }
+            if (const char* sd = JsonString(sk, "SD")) {
+                humidity = sd;
+            }
+            if (const char* wd = JsonString(sk, "WD")) {
+                wind = wd;
+            }
+            if (const char* ws = JsonString(sk, "WS")) {
+                if (!wind.empty()) {
+                    wind += " ";
+                }
+                wind += ws;
+            }
+            if (const char* aqi = JsonString(sk, "aqi")) {
+                air = AqiLabel(std::atoi(aqi));
+            }
+            cJSON_Delete(sk);
+        }
+    }
+    return !text.empty() || !range.empty() || !temp.empty();
+}
+
+bool StandbyPage::FetchLegacy(const std::string& code, std::string& city, std::string& text,
+                              std::string& temp, std::string& range, std::string& humidity,
+                              std::string& wind, std::string& air) {
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return false;
