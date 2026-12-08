@@ -16,6 +16,7 @@
 #include <driver/gpio.h>
 #include <esp_log.h>
 #include <esp_netif_sntp.h>
+#include <sys/time.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
@@ -329,6 +330,9 @@ void StartTimeSyncOnce() {
     setenv("TZ", "CST-8", 1);
     tzset();
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    // 同步成功回调：待机页只有在这之后才认为时间是可信的，
+    // 避免复位后把 RTC 里残留的旧时间当成真的显示出来。
+    cfg.sync_cb = [](struct timeval* tv) { StandbyPage::GetInstance().OnTimeSynced(); };
     esp_netif_sntp_init(&cfg);
 }
 }  // namespace
