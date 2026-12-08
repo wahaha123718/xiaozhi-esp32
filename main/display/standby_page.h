@@ -36,6 +36,10 @@ public:
     std::string CityCode() const;
     std::string CityName() const;
 
+    // 当前正在用的背景图源（用户自定义优先，否则固件内置那张）。
+    // 播放页要拿同一张当底，这样手机换背景两页一起变。
+    const lv_image_dsc_t* BackgroundSrc() const;
+
 private:
     StandbyPage() = default;
     ~StandbyPage() = default;
