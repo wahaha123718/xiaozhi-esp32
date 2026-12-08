@@ -263,6 +263,7 @@ void MusicPlayer::PlayLoop(std::string url) {
     codec->SetOutputHold(true);
     std::vector<int16_t> pcm;
     std::vector<int16_t> rs_buf;
+    std::vector<int16_t> st_buf;  // 左右各一份的交错缓冲
     double rs_phase = 0.0;
     int16_t rs_prev = 0;
     int decoded_bytes_total = 0;
@@ -517,7 +518,17 @@ void MusicPlayer::PlayLoop(std::string url) {
                 codec->EnableOutput(true);
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
-            codec->OutputData(rs_buf);
+            // 喇叭这条 I2S 是立体声格式（一帧 = 左槽 + 右槽，各 32 位），而音乐解码出来是
+            // 单声道。只写一份的话硬件半帧就把一帧收完了，声音会快一倍、音调高一个八度
+            // （实测：24000 个样本只花 455ms）。这里把每个样本复制成左+右两份，
+            // 48000 个 word 才凑满 24000 帧 = 正好 1 秒。
+            // 注意：只在这一段做，公共的 codec Write 和助手语音一个字都不动。
+            st_buf.resize(rs_buf.size() * 2);
+            for (size_t i = 0; i < rs_buf.size(); ++i) {
+                st_buf[i * 2] = rs_buf[i];
+                st_buf[i * 2 + 1] = rs_buf[i];
+            }
+            codec->OutputData(st_buf);
 
             samples = static_cast<int>(rs_buf.size());
             diag_samples += samples;
@@ -588,6 +599,7 @@ std::string MusicPlayer::ProbeOutput(int rate) {
     // 441Hz 正弦、音量压得很低（约 2%），够测时序又不会吵人
     constexpr int kChunk = 512;
     std::vector<int16_t> buf(kChunk);
+    std::vector<int16_t> stbuf(kChunk * 2);
     int total = out_rate;  // out_rate 个单声道样本 = 1 秒
     int sent = 0;
     int chunks = 0;
@@ -606,7 +618,13 @@ std::string MusicPlayer::ProbeOutput(int rate) {
                 phase -= 2.0 * M_PI;
             }
         }
-        codec->OutputData(buf);
+        // 和正式播放一样按立体声交错写入，这样测出来的才是真实播放时长
+        stbuf.resize(n * 2);
+        for (int i = 0; i < n; ++i) {
+            stbuf[i * 2] = buf[i];
+            stbuf[i * 2 + 1] = buf[i];
+        }
+        codec->OutputData(stbuf);
         sent += n;
         ++chunks;
     }
