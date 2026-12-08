@@ -3,6 +3,7 @@
 #include "music_player.h"
 #include "settings.h"
 
+#include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 
@@ -151,6 +152,8 @@ bool HttpGetText(const std::string& url, std::string& out, size_t max_size = 64 
     cfg.timeout_ms = 12000;
     cfg.buffer_size = 2048;
     cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+    // 网易云是 https，必须挂证书包，否则握手直接失败
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         return false;

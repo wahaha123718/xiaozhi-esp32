@@ -3,6 +3,7 @@
 #include "audio_codec.h"
 #include "board.h"
 
+#include <esp_crt_bundle.h>
 #include <esp_audio_simple_dec.h>
 #include <esp_audio_simple_dec_default.h>
 #include <esp_heap_caps.h>
@@ -199,6 +200,7 @@ void MusicPlayer::PlayLoop(std::string url) {
         cfg.buffer_size = 4096;
         cfg.keep_alive_enable = false;
         cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
         client = esp_http_client_init(&cfg);
         if (client == nullptr) {
             ESP_LOGE(TAG, "http init failed");
@@ -409,6 +411,7 @@ void MusicPlayer::LyricLoop(std::string url) {
     cfg.timeout_ms = 10000;
     cfg.buffer_size = 2048;
     cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         return;
