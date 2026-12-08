@@ -25,18 +25,24 @@ public:
     // 在第一次同步成功之前，屏幕上只显示占位符，避免露出复位残留的旧时间。
     void OnTimeSynced();
 
+    // 换城市（网页遥控用）：保存到 NVS 并立刻重拉天气
+    void SetCity(const std::string& code, const std::string& name);
+    std::string CityCode() const;
+    std::string CityName() const;
+
 private:
     StandbyPage() = default;
     ~StandbyPage() = default;
 
     void CreateUiLocked();
     void ApplyWeatherLocked();
+    void EnsureCityLoaded();
     static void TimerCallback(lv_timer_t* timer);
     static void WeatherTaskEntry(void* arg);
     void WeatherLoop();
-    bool FetchWeather(std::string& city, std::string& text, std::string& temp,
-                      std::string& range, std::string& humidity, std::string& wind,
-                      std::string& air);
+    bool FetchWeather(const std::string& code, std::string& city, std::string& text,
+                      std::string& temp, std::string& range, std::string& humidity,
+                      std::string& wind, std::string& air);
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* time_label_ = nullptr;
@@ -66,6 +72,13 @@ private:
     std::string pending_wind_;
     std::string pending_air_;
     bool weather_dirty_ = false;
+
+    // 天气城市（可在网页上改），默认资中县
+    mutable std::mutex city_mutex_;
+    std::string city_code_ = "101271204";
+    std::string city_name_ = "资中县";
+    bool city_loaded_ = false;
+    volatile bool force_refresh_ = false;  // 网页改了城市，天气任务立即重拉
 };
 
 #endif  // STANDBY_PAGE_H
