@@ -27,6 +27,12 @@ public:
 
     // 换城市（网页遥控用）：保存到 NVS 并立刻重拉天气
     void SetCity(const std::string& code, const std::string& name);
+
+    // 换背景（网页遥控用）：data 为 240*320 的 RGB565 小端像素（153600 字节）。
+    // 写进 bg 分区，重启不丢；返回 false 表示分区不存在或写失败。
+    bool SetUserBackground(const uint8_t* rgb565, size_t len);
+    // 恢复出厂那张背景
+    void ResetUserBackground();
     std::string CityCode() const;
     std::string CityName() const;
 
@@ -35,6 +41,8 @@ private:
     ~StandbyPage() = default;
 
     void CreateUiLocked();
+    void LoadUserBackground();
+    void ApplyBackgroundSrc();
     void ApplyWeatherLocked();
     void EnsureCityLoaded();
     static void TimerCallback(lv_timer_t* timer);
@@ -54,6 +62,7 @@ private:
     bool HttpGet(const std::string& url, std::string& body);
 
     lv_obj_t* root_ = nullptr;
+    lv_obj_t* bg_obj_ = nullptr;
     lv_obj_t* time_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
     lv_obj_t* weather_label_ = nullptr;
@@ -81,6 +90,12 @@ private:
     std::string pending_wind_;
     std::string pending_air_;
     bool weather_dirty_ = false;
+
+    // 用户自定义背景：像素放 PSRAM，flash 里存一份，开机读回来
+    uint8_t* user_bg_ = nullptr;
+    bool user_bg_valid_ = false;
+    volatile bool bg_pending_ = false;
+    lv_image_dsc_t user_bg_dsc;
 
     // 天气城市（可在网页上改），默认资中县
     mutable std::mutex city_mutex_;
