@@ -272,18 +272,8 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
         }
     }
 
-    size_t bytes_written = 0;
-    // 原先是 portMAX_DELAY：万一通道被关掉/时钟没起来，这个写会永远挂住，
-    // 播放任务就死在这儿（表现为歌卡在一半、API 一直 active）。加超时兜底。
-    esp_err_t werr = i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t),
-                                       &bytes_written, pdMS_TO_TICKS(1000));
-    if (werr != ESP_OK) {
-        static int warn_count = 0;
-        if (++warn_count % 20 == 1) {
-            ESP_LOGW(TAG, "i2s write failed: %s (samples %d)", esp_err_to_name(werr), samples);
-        }
-        return 0;
-    }
+    size_t bytes_written;
+    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
     return bytes_written / sizeof(int32_t);
 }
 

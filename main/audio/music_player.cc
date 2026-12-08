@@ -263,10 +263,6 @@ void DownloadTaskEntry(void* arg) {
         }
     }
 
-    if (client != nullptr) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-    }
     if (buf != nullptr) {
         free(buf);
     }
@@ -650,10 +646,6 @@ void MusicPlayer::PlayLoop(std::string url) {
     }
     if (out_buf != nullptr) {
         free(out_buf);
-    }
-    if (client != nullptr) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
     }
     // 采样率全程没动过（音乐是软件重采样到 24k 的），喇叭输出也不由我们开关，
     // 所以这里什么都不用恢复——助手那条路完全没被碰过。
