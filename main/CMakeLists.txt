@@ -2,6 +2,7 @@
 set(SOURCES "audio/audio_codec.cc"
             "audio/audio_debugger.cc"
             "audio/audio_service.cc"
+            "audio/music_player.cc"
             "audio/demuxer/ogg_demuxer.cc"
             "notify/notify_player.cc"
             "audio/codecs/no_audio_codec.cc"
@@ -1234,6 +1235,8 @@ idf_component_register(SRCS ${SOURCES}
                         app_update
                         http_parser
                         esp_http_server
+                        esp_http_client
+                        esp_audio_codec
                         esp_partition
                         spi_flash
                         mbedtls
