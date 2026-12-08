@@ -216,7 +216,7 @@ esp_err_t MusicSearchHandler(httpd_req_t* req) {
     std::string body;
     if (!HttpGetText(url, body)) {
         ESP_LOGW(TAG, "search failed: %s", url.c_str());
-        httpd_resp_send_err(req, HTTPD_502_BAD_GATEWAY, "search failed");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "search failed");
         return ESP_FAIL;
     }
     httpd_resp_set_type(req, "application/json; charset=utf-8");
@@ -311,11 +311,18 @@ void RegisterMusicHandlers(httpd_handle_t server) {
     ctl.handler = MusicCtlHandler;
     httpd_register_uri_handler(server, &ctl);
 
-    static httpd_uri_t source = {};
-    source.uri = "/api/music/source";
-    source.method = HTTP_ANY;
-    source.handler = MusicSourceHandler;
-    httpd_register_uri_handler(server, &source);
+    static httpd_uri_t source_get = {};
+    source_get.uri = "/api/music/source";
+    source_get.method = HTTP_GET;
+    source_get.handler = MusicSourceHandler;
+    httpd_register_uri_handler(server, &source_get);
+
+    // HTTP_ANY 是个 int 宏，C++ 里塞不进 http_method 枚举，所以 GET/POST 各注册一次
+    static httpd_uri_t source_post = {};
+    source_post.uri = "/api/music/source";
+    source_post.method = HTTP_POST;
+    source_post.handler = MusicSourceHandler;
+    httpd_register_uri_handler(server, &source_post);
 
     ESP_LOGI(TAG, "music api registered");
 }
