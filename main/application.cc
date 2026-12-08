@@ -15,11 +15,13 @@
 
 #include <driver/gpio.h>
 #include <esp_log.h>
-#include <esp_sntp.h>
+#include <esp_netif_sntp.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <limits>
 
 #define TAG "Application"
@@ -316,10 +318,25 @@ void Application::Run() {
     }
 }
 
+namespace {
+// IDF v6 已经没有 configTzTime，改用 esp_netif_sntp 校时（只初始化一次）
+void StartTimeSyncOnce() {
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    started = true;
+    setenv("TZ", "CST-8", 1);
+    tzset();
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    esp_netif_sntp_init(&cfg);
+}
+}  // namespace
+
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     // 待机页：校时 + 启动天气拉取
-    configTzTime("CST-8", "ntp.aliyun.com", "cn.pool.ntp.org");
+    StartTimeSyncOnce();
     StandbyPage::GetInstance().StartWeatherTask();
     auto state = GetDeviceState();
 
