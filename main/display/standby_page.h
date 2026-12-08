@@ -21,6 +21,10 @@ public:
     // 启动后台天气拉取任务（幂等，只有第一次生效）
     void StartWeatherTask();
 
+    // SNTP 同步成功回调（由 application.cc 的 sync_cb 调用）。
+    // 在第一次同步成功之前，屏幕上只显示占位符，避免露出复位残留的旧时间。
+    void OnTimeSynced();
+
 private:
     StandbyPage() = default;
     ~StandbyPage() = default;
@@ -50,6 +54,8 @@ private:
 
     bool visible_ = false;
     bool weather_task_started_ = false;
+    // 本次开机后是否已成功对过一次时（volatile：跨任务写、LVGL 定时器读）
+    volatile bool time_synced_ = false;
 
     mutable std::mutex mutex_;
     std::string pending_city_;
