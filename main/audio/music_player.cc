@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 #define TAG "Music"
 
@@ -84,6 +85,31 @@ bool JsonStringValue(const std::string& json, const std::string& key, std::strin
         }
     }
     return false;
+}
+
+}  // namespace
+
+namespace {
+
+// 302 的 Location 头只能从事件回调里捞，get_header 拿不到响应头
+struct RedirectCtx {
+    char location[512];
+};
+
+esp_err_t RedirectEventHandler(esp_http_client_event_t* evt) {
+    if (evt == nullptr) {
+        return ESP_OK;
+    }
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key != nullptr &&
+        evt->header_value != nullptr) {
+        if (strncasecmp(evt->header_key, "Location", 8) == 0) {
+            auto* ctx = static_cast<RedirectCtx*>(evt->user_data);
+            if (ctx != nullptr) {
+                snprintf(ctx->location, sizeof(ctx->location), "%s", evt->header_value);
+            }
+        }
+    }
+    return ESP_OK;
 }
 
 }  // namespace
@@ -201,6 +227,7 @@ void MusicPlayer::PlayLoop(std::string url) {
         std::string cur = url;
         bool have_stream = false;
         int64_t content_len = 0;
+        RedirectCtx redirect_ctx = {};
         for (int hop = 0; hop < 4 && !have_stream; ++hop) {
             if (client != nullptr) {
                 esp_http_client_close(client);
@@ -214,6 +241,10 @@ void MusicPlayer::PlayLoop(std::string url) {
             cfg.keep_alive_enable = false;
             cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
             cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            // 302 的 Location 只能在事件回调里拿到（esp_http_client_get_header 取的是请求头）
+            redirect_ctx.location[0] = '\0';
+            cfg.user_data = &redirect_ctx;
+            cfg.event_handler = RedirectEventHandler;
             client = esp_http_client_init(&cfg);
             if (client == nullptr) {
                 ESP_LOGE(TAG, "http init failed");
@@ -228,10 +259,8 @@ void MusicPlayer::PlayLoop(std::string url) {
             content_len = esp_http_client_fetch_headers(client);
             int status = esp_http_client_get_status_code(client);
             if (status >= 300 && status < 400) {
-                char* loc = nullptr;
-                if (esp_http_client_get_header(client, "Location", &loc) == ESP_OK && loc != nullptr &&
-                    loc[0] != '\0') {
-                    std::string next(loc);
+                if (redirect_ctx.location[0] != '\0') {
+                    std::string next(redirect_ctx.location);
                     ESP_LOGI(TAG, "redirect %d -> %s", status, next.c_str());
                     if (next.rfind("http", 0) == 0) {
                         cur = next;
