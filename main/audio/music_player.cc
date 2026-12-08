@@ -211,6 +211,9 @@ void MusicPlayer::PlayLoop(std::string url) {
             break;
         }
         int64_t content_len = esp_http_client_fetch_headers(client);
+        // 关键诊断：外链会 302 跳到 CDN，这里打状态码就知道跳没跳过去
+        ESP_LOGI(TAG, "stream status %d, content_len %d",
+                 esp_http_client_get_status_code(client), static_cast<int>(content_len));
         if (!esp_http_client_is_complete_data_received(client) && content_len <= 0) {
             ESP_LOGW(TAG, "no content length");
         }
