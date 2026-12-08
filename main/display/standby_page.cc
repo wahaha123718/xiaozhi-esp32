@@ -149,7 +149,7 @@ void StandbyPage::CreateUiLocked() {
                             &outline_big);
     lv_label_set_text(time_label_, "--:--");
 
-    date_label_ = MakeLabel(root_, &font_simhei_20, kColorDate, LV_ALIGN_TOP_MID, 0, 117,
+    date_label_ = MakeLabel(root_, &font_simhei_20, kColorDate, LV_ALIGN_TOP_MID, 0, 107,
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
