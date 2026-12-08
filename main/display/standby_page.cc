@@ -39,7 +39,8 @@ constexpr int kLeftX = 30;
 
 // 配色（压在照片上，需要高饱和 + 黑色描边才看得清）
 constexpr uint32_t kColorDate = 0xFFD166;     // 暖黄
-constexpr uint32_t kColorTime = 0x5FE3FF;     // 亮青（大号时间）
+constexpr uint32_t kColorTime = 0x6CFFB4;     // 薄荷绿（大号时间）
+constexpr uint32_t kColorTemp = 0xFFB070;     // 橙（温度区间）
 constexpr uint32_t kColorWeather = 0x8FD0FF;  // 淡蓝
 constexpr uint32_t kColorCity = 0xBAC8D8;     // 灰蓝
 constexpr uint32_t kColorHumidity = 0x7FE0C5; // 青绿
@@ -152,9 +153,12 @@ void StandbyPage::CreateUiLocked() {
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
-    // 中部：城市 + 天气（不再单显当前温度，和下面的区间重复）
+    // 中部：城市 + 天气现象一行，温度区间单独一行放在下面
     weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_LEFT, kLeftX,
-                               176, &outline_small);
+                               172, &outline_small);
+    range_label_ = MakeLabel(root_, &font_simhei_20, kColorTemp, LV_ALIGN_TOP_LEFT, kLeftX, 198,
+                             &outline_small);
+    lv_label_set_text(range_label_, "--~--度");
 
     // 分隔线
     divider_ = lv_obj_create(root_);
@@ -162,14 +166,14 @@ void StandbyPage::CreateUiLocked() {
     lv_obj_set_size(divider_, 180, 1);
     lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
-    lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 210);
+    lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 230);
 
     // 下方：湿度 / 风力 / 空气质量，三行统一左对齐（左边一条竖线，跟城市行齐平）
     humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_LEFT, kLeftX,
-                                216, &outline_small);
-    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_LEFT, kLeftX, 239,
+                                236, &outline_small);
+    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_LEFT, kLeftX, 258,
                             &outline_small);
-    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_LEFT, kLeftX, 262,
+    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_LEFT, kLeftX, 280,
                            &outline_small);
 
     timer_ = lv_timer_create(&StandbyPage::TimerCallback, 1000, this);
@@ -247,7 +251,7 @@ void StandbyPage::TimerCallback(lv_timer_t* timer) {
 }
 
 void StandbyPage::ApplyWeatherLocked() {
-    std::string city, text, temp, humidity, wind, air;
+    std::string city, text, temp, range, humidity, wind, air;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!weather_dirty_) {
@@ -256,6 +260,7 @@ void StandbyPage::ApplyWeatherLocked() {
         city = pending_city_;
         text = pending_text_;
         temp = pending_temp_;
+        range = pending_range_;
         humidity = pending_humidity_;
         wind = pending_wind_;
         air = pending_air_;
@@ -269,6 +274,9 @@ void StandbyPage::ApplyWeatherLocked() {
     if (weather_label_ != nullptr && !text.empty()) {
         std::string line = city.empty() ? text : (city + " " + text);
         lv_label_set_text(weather_label_, line.c_str());
+    }
+    if (range_label_ != nullptr && !range.empty()) {
+        lv_label_set_text(range_label_, range.c_str());
     }
     if (humidity_label_ != nullptr && !humidity.empty()) {
         std::string line = "湿度 " + humidity;
@@ -303,19 +311,20 @@ void StandbyPage::WeatherLoop() {
     // 等网络和 DNS 稳定
     vTaskDelay(pdMS_TO_TICKS(8000));
     while (true) {
-        std::string city, text, temp, humidity, wind, air;
-        bool ok = FetchWeather(city, text, temp, humidity, wind, air);
+        std::string city, text, temp, range, humidity, wind, air;
+        bool ok = FetchWeather(city, text, temp, range, humidity, wind, air);
         if (ok) {
             std::lock_guard<std::mutex> lock(mutex_);
             pending_city_ = city;
             pending_text_ = text;
             pending_temp_ = temp;
+            pending_range_ = range;
             pending_humidity_ = humidity;
             pending_wind_ = wind;
             pending_air_ = air;
             weather_dirty_ = true;
-            ESP_LOGI(TAG, "weather: %s %s %s %s %s %s", city.c_str(), text.c_str(), temp.c_str(),
-                     humidity.c_str(), wind.c_str(), air.c_str());
+            ESP_LOGI(TAG, "weather: %s %s %s %s %s %s %s", city.c_str(), text.c_str(),
+                     range.c_str(), temp.c_str(), humidity.c_str(), wind.c_str(), air.c_str());
         } else {
             ESP_LOGW(TAG, "weather fetch failed");
         }
@@ -324,7 +333,8 @@ void StandbyPage::WeatherLoop() {
 }
 
 bool StandbyPage::FetchWeather(std::string& city, std::string& text, std::string& temp,
-                               std::string& humidity, std::string& wind, std::string& air) {
+                               std::string& range, std::string& humidity, std::string& wind,
+                               std::string& air) {
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return false;
@@ -379,7 +389,7 @@ bool StandbyPage::FetchWeather(std::string& city, std::string& text, std::string
                 std::string hi = PickNumber(JsonString(today, "high"));
                 std::string lo = PickNumber(JsonString(today, "low"));
                 if (!hi.empty() && !lo.empty()) {
-                    text += " " + lo + "~" + hi + "度";
+                    range = lo + "~" + hi + "度";
                 }
                 const char* fx = JsonString(today, "fx");
                 const char* fl = JsonString(today, "fl");
