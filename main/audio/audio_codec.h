@@ -43,12 +43,6 @@ public:
     // 默认实现返回 false（不支持切换的 codec 就保持原样）。
     virtual bool SetOutputSampleRate(int sample_rate) { return false; }
 
-    // 放音乐时把喇叭输出“钉住”：助手空闲时那个每秒一次的自动关输出
-    // （AudioService 的省电逻辑）会和播放任务抢同一路 I2S，
-    // 关掉的那一瞬间 i2s_channel_write 会阻塞在 portMAX_DELAY，歌就卡死在那里。
-    void SetOutputHold(bool hold) { output_hold_ = hold; }
-    inline bool output_hold() const { return output_hold_; }
-
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }
     inline int input_sample_rate() const { return input_sample_rate_; }
@@ -68,7 +62,6 @@ protected:
     bool input_reference_ = false;
     bool input_enabled_ = false;
     bool output_enabled_ = false;
-    bool output_hold_ = false;   // true 时忽略 EnableOutput(false)，见 SetOutputHold
     int input_sample_rate_ = 0;
     int output_sample_rate_ = 0;
     int input_channels_ = 1;

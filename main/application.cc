@@ -11,6 +11,7 @@
 #include "standby_page.h"
 #include "remote_control.h"
 #include "player_page.h"
+#include "music_player.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
@@ -972,6 +973,10 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+
+    // 正在放歌时被唤醒：先把音乐暂停。音乐走的是主板的播放队列，
+    // 队列不空的话自动模式会一直等“队列排空”，喊了没反应。
+    MusicPlayer::GetInstance().SetPaused(true);
 
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);

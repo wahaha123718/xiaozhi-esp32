@@ -1,5 +1,6 @@
 #include "music_player.h"
 
+#include "application.h"  // GetAudioService()：把 PCM 交给主板输出
 #include "audio_codec.h"
 #include "board.h"
 
@@ -14,6 +15,7 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/stream_buffer.h>
 #include <freertos/task.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@ namespace {
 constexpr size_t kInBufSize = 8 * 1024;    // 网络读缓冲
 constexpr size_t kOutBufSize = 16 * 1024;  // 一帧 PCM 输出缓冲
 constexpr int kStackSize = 12 * 1024;
+constexpr size_t kRingBytes = 1024 * 1024;  // 下载环形缓冲 1MB（PSRAM），约 60 秒的歌
 
 // 歌词里这些是制作名单，不要显示
 const char* kCreditWords[] = {"作词", "作曲", "编曲", "制作", "录音", "混音", "母带", "和声",
@@ -154,6 +157,124 @@ esp_err_t RedirectEventHandler(esp_http_client_event_t* evt) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// 下载任务：只干一件事——把歌的字节流灌进环形缓冲。
+//
+// 为什么必须单独一个任务：喇叭写入是“实时阻塞”的（写 48ms 的音频就要卡住 48ms），
+// 如果读网络和写喇叭挤在同一个任务里，写的时候完全没空读，网络那边就断供；
+// 实测单线程时每秒只能解出 3~4 千个样本（应该 24000），歌听着像卡带。
+// 拆成两个任务后，下载一直在后台补数据，播放那边只管按节奏取，互不干扰。
+// ---------------------------------------------------------------------------
+struct DownloadCtx {
+    std::string url;
+    StreamBufferHandle_t sb = nullptr;  // 环形缓冲（PSRAM），下载方写、播放方读
+    std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};  // 读到结尾（正常结束或出错都算）
+    std::atomic<bool> exited{false};
+    std::atomic<int> content_len{0};
+};
+
+void DownloadTaskEntry(void* arg) {
+    auto* ctx = static_cast<DownloadCtx*>(arg);
+    uint8_t* buf = static_cast<uint8_t*>(heap_caps_malloc(4096, MALLOC_CAP_SPIRAM));
+    if (buf == nullptr) {
+        buf = static_cast<uint8_t*>(malloc(4096));
+    }
+    esp_http_client_handle_t client = nullptr;
+    std::string cur = ctx->url;
+    bool have_stream = false;
+
+    if (buf != nullptr) {
+        // 自己跟 302（网易云外链跳到 CDN），最多 4 跳
+        for (int hop = 0; hop < 4 && !have_stream && !ctx->stop.load(); ++hop) {
+            if (client != nullptr) {
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                client = nullptr;
+            }
+            esp_http_client_config_t cfg = {};
+            cfg.url = cur.c_str();
+            cfg.timeout_ms = 2000;  // 短一点：停止时能尽快退出，不拖住收尾
+            cfg.buffer_size = 4096;
+            cfg.keep_alive_enable = false;
+            cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            static RedirectCtx redirect_ctx;
+            redirect_ctx.location[0] = '\0';
+            cfg.user_data = &redirect_ctx;
+            cfg.event_handler = RedirectEventHandler;
+            client = esp_http_client_init(&cfg);
+            if (client == nullptr) {
+                ESP_LOGE(TAG, "http init failed");
+                break;
+            }
+            esp_http_client_set_header(client, "Referer", "https://music.163.com/");
+            esp_http_client_set_header(client, "Accept", "*/*");
+            if (esp_http_client_open(client, 0) != ESP_OK) {
+                ESP_LOGE(TAG, "http open failed");
+                break;
+            }
+            int64_t content_len = esp_http_client_fetch_headers(client);
+            int status = esp_http_client_get_status_code(client);
+            if (status >= 300 && status < 400) {
+                std::string next(redirect_ctx.location);
+                if (!next.empty()) {
+                    ESP_LOGI(TAG, "redirect %d -> %s", status, next.c_str());
+                    if (next.rfind("http", 0) == 0) {
+                        cur = next;
+                    } else if (next[0] == '/') {
+                        size_t p = cur.find("://");
+                        size_t slash = p == std::string::npos ? std::string::npos : cur.find('/', p + 3);
+                        cur = (slash == std::string::npos ? cur : cur.substr(0, slash)) + next;
+                    }
+                    continue;
+                }
+                ESP_LOGW(TAG, "redirect without location, status %d", status);
+                break;
+            }
+            ESP_LOGI(TAG, "stream status %d, content_len %d", status, static_cast<int>(content_len));
+            if (content_len > 0) {
+                ctx->content_len.store(static_cast<int>(content_len));
+            }
+            have_stream = true;
+        }
+    }
+
+    while (have_stream && !ctx->stop.load()) {
+        int n = esp_http_client_read(client, reinterpret_cast<char*>(buf), 4096);
+        if (n > 0) {
+            size_t off = 0;
+            while (off < static_cast<size_t>(n) && !ctx->stop.load()) {
+                size_t w = xStreamBufferSend(ctx->sb, buf + off, static_cast<size_t>(n) - off,
+                                             pdMS_TO_TICKS(100));
+                off += w;
+            }
+        } else if (n == 0) {
+            if (esp_http_client_is_complete_data_received(client)) {
+                break;
+            }
+            if (ctx->stop.load()) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        } else {
+            ESP_LOGW(TAG, "read error %d", n);
+            break;
+        }
+    }
+
+    if (client != nullptr) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+    }
+    if (buf != nullptr) {
+        free(buf);
+    }
+    ctx->done.store(true);
+    ctx->exited.store(true);
+    vTaskDelete(nullptr);
+}
+
 MusicPlayer& MusicPlayer::GetInstance() {
     static MusicPlayer instance;
     return instance;
@@ -250,20 +371,15 @@ void MusicPlayer::PlayLoop(std::string url) {
         return;
     }
 
-    esp_http_client_handle_t client = nullptr;
     void* dec = nullptr;
     uint8_t* in_buf = nullptr;
     uint8_t* out_buf = nullptr;
     int original_rate = codec->output_sample_rate();
-    // 喇叭的固定输出采样率（这块板是 24k），音乐一律重采样到这个值，
-    // 运行时绝不改 I2S 时钟——改了连助手说话都会变调。
+    // 喇叭的固定输出采样率（这块板是 24k），音乐一律重采样到这个值。
+    // 只读这个值，绝不改时钟；PCM 交给主板后由主板自己的输出逻辑送喇叭。
     int out_rate = original_rate > 0 ? original_rate : 24000;
-    // 钉住喇叭输出：AudioService 空闲时每秒会 EnableOutput(false) 一次，
-    // 和前台的播放任务抢同一路 I2S，会打断甚至卡死播放。
-    codec->SetOutputHold(true);
     std::vector<int16_t> pcm;
     std::vector<int16_t> rs_buf;
-    std::vector<int16_t> st_buf;  // 左右各一份的交错缓冲
     double rs_phase = 0.0;
     int16_t rs_prev = 0;
     int decoded_bytes_total = 0;
@@ -271,65 +387,46 @@ void MusicPlayer::PlayLoop(std::string url) {
     int channels = 1;
 
     do {
-        // 网易云外链是 302 跳到 CDN，esp_http_client 的低层 open/read 不会自动跟，
-        // 所以这里自己跟最多 4 跳（Location 可能是 http 的 CDN 地址）。
-        std::string cur = url;
-        bool have_stream = false;
-        int64_t content_len = 0;
-        RedirectCtx redirect_ctx = {};
-        for (int hop = 0; hop < 4 && !have_stream; ++hop) {
-            if (client != nullptr) {
-                esp_http_client_close(client);
-                esp_http_client_cleanup(client);
-                client = nullptr;
-            }
-            esp_http_client_config_t cfg = {};
-            cfg.url = cur.c_str();
-            cfg.timeout_ms = 12000;
-            cfg.buffer_size = 4096;
-            cfg.keep_alive_enable = false;
-            cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
-            cfg.crt_bundle_attach = esp_crt_bundle_attach;
-            // 302 的 Location 只能在事件回调里拿到（esp_http_client_get_header 取的是请求头）
-            redirect_ctx.location[0] = '\0';
-            cfg.user_data = &redirect_ctx;
-            cfg.event_handler = RedirectEventHandler;
-            client = esp_http_client_init(&cfg);
-            if (client == nullptr) {
-                ESP_LOGE(TAG, "http init failed");
-                break;
-            }
-            esp_http_client_set_header(client, "Referer", "https://music.163.com/");
-            esp_http_client_set_header(client, "Accept", "*/*");
-            if (esp_http_client_open(client, 0) != ESP_OK) {
-                ESP_LOGE(TAG, "http open failed");
-                break;
-            }
-            content_len = esp_http_client_fetch_headers(client);
-            int status = esp_http_client_get_status_code(client);
-            if (status >= 300 && status < 400) {
-                if (redirect_ctx.location[0] != '\0') {
-                    std::string next(redirect_ctx.location);
-                    ESP_LOGI(TAG, "redirect %d -> %s", status, next.c_str());
-                    if (next.rfind("http", 0) == 0) {
-                        cur = next;
-                    } else if (next[0] == '/') {
-                        // 相对地址：拼到原地址的 host 上
-                        size_t p = cur.find("://");
-                        size_t slash = p == std::string::npos ? std::string::npos : cur.find('/', p + 3);
-                        cur = (slash == std::string::npos ? cur : cur.substr(0, slash)) + next;
-                    }
-                    continue;
-                }
-                ESP_LOGW(TAG, "redirect without location, status %d", status);
-                break;
-            }
-            ESP_LOGI(TAG, "stream status %d, content_len %d", status, static_cast<int>(content_len));
-            have_stream = true;
+        // 网络下载交给独立任务（DownloadTaskEntry），本任务只负责解码 + 交给主板。
+        // 必须拆开：主板播放队列满时 push 会阻塞（队列只有 2 帧 ≈ 120ms），
+        // 阻塞期间如果还要自己去读网络，网络就断供——实测每秒只解出 3~4 千样本。
+        auto* ctx = new DownloadCtx();
+        ctx->url = url;
+        ctx->sb = xStreamBufferCreateWithCaps(kRingBytes, 1, MALLOC_CAP_SPIRAM);
+        if (ctx->sb == nullptr) {
+            ctx->sb = xStreamBufferCreateWithCaps(kRingBytes, 1, MALLOC_CAP_8BIT);
         }
-        if (!have_stream) {
+        if (ctx->sb == nullptr) {
+            ESP_LOGE(TAG, "no memory for ring buffer");
+            delete ctx;
             break;
         }
+        if (xTaskCreate(DownloadTaskEntry, "music_dl", 8 * 1024, ctx, 4, nullptr) != pdPASS) {
+            ESP_LOGE(TAG, "create download task failed");
+            vStreamBufferDelete(ctx->sb);
+            delete ctx;
+            break;
+        }
+        // 等它连上（最多 3 秒），主要是为了拿 content_len 估时长
+        for (int i = 0; i < 60; ++i) {
+            if (ctx->content_len.load() > 0 || ctx->done.load()) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (ctx->done.load() && ctx->content_len.load() <= 0) {
+            ESP_LOGW(TAG, "stream not available");
+            ctx->stop.store(true);
+            for (int i = 0; i < 150 && !ctx->exited.load(); ++i) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            if (ctx->exited.load()) {
+                vStreamBufferDelete(ctx->sb);
+                delete ctx;
+            }
+            break;
+        }
+        int64_t content_len = ctx->content_len.load();
         if (content_len <= 0) {
             ESP_LOGW(TAG, "no content length");
         }
@@ -369,23 +466,18 @@ void MusicPlayer::PlayLoop(std::string url) {
                 continue;
             }
 
-            // 1) 缓冲没满就继续从网络补数据
+            // 1) 从环形缓冲取数据（下载任务在后台一直补，慢网络也不会卡住播放）
             if (!eos && avail < kInBufSize) {
-                int n = esp_http_client_read(client, reinterpret_cast<char*>(in_buf) + avail,
-                                             static_cast<int>(kInBufSize - avail));
+                size_t n = xStreamBufferReceive(ctx->sb, in_buf + avail,
+                                                kInBufSize - avail, pdMS_TO_TICKS(200));
                 if (n > 0) {
                     avail += static_cast<uint32_t>(n);
                     eof_guard = 0;
-                } else if (n == 0) {
-                    if (esp_http_client_is_complete_data_received(client) || ++eof_guard > 8) {
-                        eos = true;
-                    } else {
-                        vTaskDelay(pdMS_TO_TICKS(20));
-                    }
+                } else if (ctx->done.load() && xStreamBufferIsEmpty(ctx->sb)) {
+                    eos = true;   // 下载结束且缓冲取空：这首歌放完了
+                }
+                if (n == 0) {
                     continue;
-                } else {
-                    ESP_LOGW(TAG, "read error %d", n);
-                    break;
                 }
             }
             if (avail == 0) {
@@ -438,14 +530,8 @@ void MusicPlayer::PlayLoop(std::string url) {
                 channels = info.channel;
             }
             if (!rate_switched) {
-                // 助手闲下来会把喇叭输出关掉，不先打开就改不了采样率，写进去也没声
-                if (!codec->output_enabled()) {
-                    codec->EnableOutput(true);
-                    vTaskDelay(pdMS_TO_TICKS(30));
-                }
-                // 不再动 I2S 采样率！这块板喇叭固定 24k（助手 TTS 由 audio_service
-                // 重采样到 24k 送进来）。运行时改时钟会把助手的声音一起带坏，
-                // 实测改过之后连“小爱同学”都变调。音乐改用软件重采样到 24k。
+                // 不动 I2S 采样率，也不自己去开关喇叭输出：PCM 交给主板，
+                // 由主板自己的输出任务负责开关和写喇叭。
                 ESP_LOGI(TAG, "music %d Hz -> speaker %d Hz (resample), %d ch", rate,
                          out_rate, channels);
                 rate_switched = true;
@@ -513,24 +599,12 @@ void MusicPlayer::PlayLoop(std::string url) {
             if (stop_requested_.load()) {
                 break;
             }
-            // 中途被助手关掉输出（比如刚说完话）就自己再打开，否则写不进去还会空转
-            if (!codec->output_enabled()) {
-                codec->EnableOutput(true);
-                vTaskDelay(pdMS_TO_TICKS(20));
-            }
-            // 喇叭这条 I2S 是立体声格式（一帧 = 左槽 + 右槽，各 32 位），而音乐解码出来是
-            // 单声道。只写一份的话硬件半帧就把一帧收完了，声音会快一倍、音调高一个八度
-            // （实测：24000 个样本只花 455ms）。这里把每个样本复制成左+右两份，
-            // 48000 个 word 才凑满 24000 帧 = 正好 1 秒。
-            // 注意：只在这一段做，公共的 codec Write 和助手语音一个字都不动。
-            st_buf.resize(rs_buf.size() * 2);
-            for (size_t i = 0; i < rs_buf.size(); ++i) {
-                st_buf[i * 2] = rs_buf[i];
-                st_buf[i * 2 + 1] = rs_buf[i];
-            }
-            codec->OutputData(st_buf);
-
+            // 交给主板：和助手说话走同一个播放队列、同一条输出路径。
+            // 我们不碰 I2S、不改采样率、不自己开关输出，也不复制声道。
             samples = static_cast<int>(rs_buf.size());
+            Application::GetInstance().GetAudioService().PushPcmToPlayback(std::move(rs_buf));
+            rs_buf.clear();
+
             diag_samples += samples;
             ++diag_blocks;
             if ((diag_blocks % 100) == 0) {
@@ -552,6 +626,20 @@ void MusicPlayer::PlayLoop(std::string url) {
             }
         }
         ESP_LOGI(TAG, "playback ended, consumed %d bytes pcm", decoded_bytes_total);
+
+        // 收尾：先让下载任务退出，再释放缓冲。它可能正卡在 send 上，reset 一下把它唤醒。
+        ctx->stop.store(true);
+        for (int i = 0; i < 150 && !ctx->exited.load(); ++i) {
+            xStreamBufferReset(ctx->sb);
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (ctx->exited.load()) {
+            vStreamBufferDelete(ctx->sb);
+            delete ctx;
+        } else {
+            // 极端情况：网络读卡住没退出来。宁可漏这点内存，也不能提前释放它的 ctx
+            ESP_LOGW(TAG, "download task still running, leak ctx");
+        }
     } while (false);
 
     if (dec != nullptr) {
@@ -567,9 +655,8 @@ void MusicPlayer::PlayLoop(std::string url) {
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
     }
-    // 采样率全程没动过（音乐是软件重采样到 24k 的），所以这里不用恢复，
-    // 助手说话的采样率配置完全没被碰过——这也是修“小爱同学也变调”的关键。
-    codec->SetOutputHold(false);
+    // 采样率全程没动过（音乐是软件重采样到 24k 的），喇叭输出也不由我们开关，
+    // 所以这里什么都不用恢复——助手那条路完全没被碰过。
     stop_requested_.store(false);
     paused_.store(false);
     position_ms_.store(0);
@@ -585,21 +672,20 @@ std::string MusicPlayer::ProbeOutput(int rate) {
     if (codec == nullptr) {
         return "{\"ok\":false,\"err\":\"no codec\"}";
     }
-    codec->SetOutputHold(true);
     if (!codec->output_enabled()) {
         codec->EnableOutput(true);
         vTaskDelay(pdMS_TO_TICKS(30));
     }
     int out_rate = codec->output_sample_rate();
     if (out_rate <= 0) {
-        codec->SetOutputHold(false);
         return "{\"ok\":false,\"err\":\"no rate\"}";
     }
 
-    // 441Hz 正弦、音量压得很低（约 2%），够测时序又不会吵人
+    // 441Hz 正弦、音量压得很低（约 2%），够测时序又不会吵人。
+    // 这里故意按“单声道原样”写（和助手说话完全相同的方式），
+    // 用来量喇叭硬件到底多快把 1 秒数据吃掉：took_ms≈500 就是硬件跑两倍速。
     constexpr int kChunk = 512;
     std::vector<int16_t> buf(kChunk);
-    std::vector<int16_t> stbuf(kChunk * 2);
     int total = out_rate;  // out_rate 个单声道样本 = 1 秒
     int sent = 0;
     int chunks = 0;
@@ -618,18 +704,11 @@ std::string MusicPlayer::ProbeOutput(int rate) {
                 phase -= 2.0 * M_PI;
             }
         }
-        // 和正式播放一样按立体声交错写入，这样测出来的才是真实播放时长
-        stbuf.resize(n * 2);
-        for (int i = 0; i < n; ++i) {
-            stbuf[i * 2] = buf[i];
-            stbuf[i * 2 + 1] = buf[i];
-        }
-        codec->OutputData(stbuf);
+        codec->OutputData(buf);
         sent += n;
         ++chunks;
     }
     int took = static_cast<int>((esp_timer_get_time() - t0) / 1000);
-    codec->SetOutputHold(false);
 
     char json[192];
     snprintf(json, sizeof(json),

@@ -144,6 +144,10 @@ public:
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+    // 外部（在线音乐）把已经解好的 PCM 交给主板，走主板自己的播放队列→喇叭输出路径，
+    // 和助手说话完全同一条路。pcm 必须是主板输出采样率（codec->output_sample_rate()）
+    // 的单声道 16 位数据；队列满了会阻塞（上限 2 帧，约 120ms 延迟）。
+    void PushPcmToPlayback(std::vector<int16_t>&& pcm);
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();

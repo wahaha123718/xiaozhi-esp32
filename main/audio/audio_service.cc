@@ -765,6 +765,29 @@ void AudioService::EnableDeviceAec(bool enable) {
 
 void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
 
+void AudioService::PushPcmToPlayback(std::vector<int16_t>&& pcm) {
+    if (pcm.empty() || service_stopped_.load()) {
+        return;
+    }
+    // 走主板的播放队列：由 AudioOutputTask 负责开输出、调音量、写喇叭。
+    // 这样一来音乐和助手说话用的是同一条输出路径，外部代码不直接碰 I2S。
+    AudioTask task;
+    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+    task.pcm = std::move(pcm);
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    const uint32_t generation = playback_generation_;
+    audio_queue_cv_.wait(lock, [this, generation]() {
+        return service_stopped_.load() || generation != playback_generation_ ||
+               audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
+    });
+    if (service_stopped_.load() || generation != playback_generation_) {
+        return;
+    }
+    playback_drained_notified_ = false;  // 有新数据了，drain 通知要重新算
+    audio_playback_queue_.push_back(std::move(task));
+    audio_queue_cv_.notify_all();
+}
+
 void AudioService::PlaySound(const std::string_view& ogg) {
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
