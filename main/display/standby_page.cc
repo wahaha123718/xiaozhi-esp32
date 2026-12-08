@@ -16,6 +16,12 @@
 // 固件内置的中文子集字体（由 lv_font_conv 生成，见 font_simhei_*.c）
 LV_FONT_DECLARE(font_simhei_16);
 LV_FONT_DECLARE(font_simhei_20);
+// 大号时间用的数字字体（bahnschrift 72，仅含数字与冒号，体积很小）
+LV_FONT_DECLARE(font_time_72);
+
+// 背景图：240x320 RGB565 原始数据，由 CMake EMBED_FILES 打进固件
+extern const uint8_t bg_standby_start[] asm("_binary_bg_standby_bin_start");
+extern const uint8_t bg_standby_end[] asm("_binary_bg_standby_bin_end");
 
 #define TAG "StandbyPage"
 
@@ -25,6 +31,23 @@ namespace {
 constexpr const char* kWeatherUrl = "http://t.weather.itboy.net/api/weather/city/101271204";
 constexpr int kRefreshMinutes = 20;  // 成功后的刷新间隔
 constexpr int kRetryMinutes = 5;     // 失败后的重试间隔
+constexpr int kScreenW = 240;
+constexpr int kScreenH = 320;
+
+// 配色（压在照片上，需要高饱和 + 黑色描边才看得清）
+constexpr uint32_t kColorDate = 0xFFD166;     // 暖黄
+constexpr uint32_t kColorTime = 0x5FE3FF;     // 亮青（大号时间）
+constexpr uint32_t kColorTemp = 0xFF9E6B;     // 橙
+constexpr uint32_t kColorWeather = 0x8FD0FF;  // 淡蓝
+constexpr uint32_t kColorCity = 0xBAC8D8;     // 灰蓝
+constexpr uint32_t kColorHumidity = 0x7FE0C5; // 青绿
+constexpr uint32_t kColorWind = 0xC9B6FF;     // 淡紫
+constexpr uint32_t kColorAir = 0x9BE36A;      // 草绿
+
+lv_image_dsc_t bg_dsc;
+lv_style_t outline_small;
+lv_style_t outline_big;
+bool styles_ready = false;
 
 const char* WeekName(int wday) {
     static const char* kNames[] = {"周日", "周一", "周二", "周三",
@@ -53,13 +76,32 @@ const char* JsonString(cJSON* obj, const char* key) {
     return cJSON_IsString(item) ? item->valuestring : nullptr;
 }
 
-// 建一个水平居中的标签
-lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, int y) {
+// 黑色描边：文字直接压在照片上，没有底色板，全靠这层描边保证可读
+void EnsureStyles() {
+    if (styles_ready) {
+        return;
+    }
+    lv_style_init(&outline_small);
+    lv_style_set_text_outline_stroke_width(&outline_small, 2);
+    lv_style_set_text_outline_stroke_color(&outline_small, lv_color_hex(0x000000));
+    lv_style_set_text_outline_stroke_opa(&outline_small, LV_OPA_90);
+
+    lv_style_init(&outline_big);
+    lv_style_set_text_outline_stroke_width(&outline_big, 3);
+    lv_style_set_text_outline_stroke_color(&outline_big, lv_color_hex(0x000000));
+    lv_style_set_text_outline_stroke_opa(&outline_big, LV_OPA_90);
+    styles_ready = true;
+}
+
+// 建一个居中标签（默认左上对齐再由调用方调整）
+lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, lv_align_t align,
+                    int x, int y, const lv_style_t* outline) {
     lv_obj_t* label = lv_label_create(parent);
     lv_obj_set_style_text_font(label, font, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_obj_add_style(label, outline, 0);
     lv_label_set_text(label, "");
-    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_align(label, align, x, y);
     return label;
 }
 
@@ -74,45 +116,69 @@ void StandbyPage::CreateUiLocked() {
     if (root_ != nullptr) {
         return;
     }
+    EnsureStyles();
 
-    // 深蓝渐变背景：比纯色耐看，彩色文字也更跳得出来
+    // 透明容器：不设背景，照片直接透出来
     root_ = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(root_);
     lv_obj_set_size(root_, LV_PCT(100), LV_PCT(100));
     lv_obj_set_pos(root_, 0, 0);
-    lv_obj_set_style_bg_color(root_, lv_color_hex(0x0B1A2E), 0);
-    lv_obj_set_style_bg_grad_color(root_, lv_color_hex(0x1B3E63), 0);
-    lv_obj_set_style_bg_grad_dir(root_, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(root_, LV_OPA_TRANSP, 0);
     lv_obj_clear_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 
-    date_label_ = MakeLabel(root_, &font_simhei_20, 0xFFD166, 18);
+    // 整屏背景图（240x320，RGB565，直接从 flash 读，不占 RAM）
+    bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    bg_dsc.header.flags = 0;
+    bg_dsc.header.w = kScreenW;
+    bg_dsc.header.h = kScreenH;
+    bg_dsc.header.stride = kScreenW * 2;
+    bg_dsc.data_size = (uint32_t)(bg_standby_end - bg_standby_start);
+    bg_dsc.data = bg_standby_start;
+
+    lv_obj_t* bg = lv_image_create(root_);
+    lv_image_set_src(bg, &bg_dsc);
+    lv_obj_set_pos(bg, 0, 0);
+
+    // 上方：日期 -> 大号时间
+    date_label_ = MakeLabel(root_, &font_simhei_20, kColorDate, LV_ALIGN_TOP_MID, 0, 15,
+                            &outline_small);
     lv_label_set_text(date_label_, "--");
 
-    time_label_ = MakeLabel(root_, &lv_font_montserrat_48, 0xFFFFFF, 44);
+    time_label_ = MakeLabel(root_, &font_time_72, kColorTime, LV_ALIGN_TOP_MID, 0, 39,
+                            &outline_big);
     lv_label_set_text(time_label_, "--:--");
 
-    temp_label_ = MakeLabel(root_, &lv_font_montserrat_28, 0xFF8A65, 112);
+    // 中部：当前温度 / 天气 / 城市
+    temp_label_ = MakeLabel(root_, &lv_font_montserrat_28, kColorTemp, LV_ALIGN_TOP_MID, 0, 131,
+                            &outline_small);
     lv_label_set_text(temp_label_, "--");
 
-    weather_label_ = MakeLabel(root_, &font_simhei_20, 0x6FD3FF, 150);
+    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_MID, 0, 171,
+                               &outline_small);
 
-    city_label_ = MakeLabel(root_, &font_simhei_16, 0x9FB3C8, 182);
+    city_label_ = MakeLabel(root_, &font_simhei_16, kColorCity, LV_ALIGN_TOP_MID, 0, 201,
+                            &outline_small);
 
+    // 分隔线
     divider_ = lv_obj_create(root_);
     lv_obj_remove_style_all(divider_);
-    lv_obj_set_size(divider_, 180, 2);
-    lv_obj_set_style_bg_color(divider_, lv_color_hex(0x2C5177), 0);
-    lv_obj_set_style_bg_opa(divider_, LV_OPA_COVER, 0);
-    lv_obj_align(divider_, LV_ALIGN_TOP_MID, 0, 214);
+    lv_obj_set_size(divider_, 120, 1);
+    lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
+    lv_obj_align(divider_, LV_ALIGN_TOP_MID, 0, 231);
 
-    humidity_label_ = MakeLabel(root_, &font_simhei_16, 0x7FE0C5, 226);
-    wind_label_ = MakeLabel(root_, &font_simhei_16, 0xC9B6FF, 252);
-    air_label_ = MakeLabel(root_, &font_simhei_16, 0x9BE36A, 278);
+    // 下方：湿度 / 风力 / 空气质量，三行全部居中
+    humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_MID, 0, 237,
+                                &outline_small);
+    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_MID, 0, 261,
+                            &outline_small);
+    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_MID, 0, 285,
+                           &outline_small);
 
     timer_ = lv_timer_create(&StandbyPage::TimerCallback, 1000, this);
-    ESP_LOGI(TAG, "standby ui created");
+    ESP_LOGI(TAG, "standby ui created (bg %u bytes)", (unsigned)bg_dsc.data_size);
 }
 
 void StandbyPage::Show() {
