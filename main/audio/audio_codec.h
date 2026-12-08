@@ -38,6 +38,11 @@ public:
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
 
+    // 音乐播放用：临时把喇叭的输出采样率切到音乐本身的值（44.1k 等）。
+    // 助手说话是 16k，所以播完必须切回来，否则语速音调都会变。
+    // 默认实现返回 false（不支持切换的 codec 就保持原样）。
+    virtual bool SetOutputSampleRate(int sample_rate) { return false; }
+
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }
     inline int input_sample_rate() const { return input_sample_rate_; }
