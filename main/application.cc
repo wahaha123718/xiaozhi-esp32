@@ -8,12 +8,14 @@
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
+#include "standby_page.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
 
 #include <driver/gpio.h>
 #include <esp_log.h>
+#include <esp_sntp.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
@@ -316,6 +318,9 @@ void Application::Run() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    // 待机页：校时 + 启动天气拉取
+    configTzTime("CST-8", "ntp.aliyun.com", "cn.pool.ntp.org");
+    StandbyPage::GetInstance().StartWeatherTask();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -1042,6 +1047,11 @@ void Application::HandleStateChangedEvent() {
     auto led = board.GetLed();
     led->OnStateChanged();
 
+    // 只要不是空闲状态，就收起待机页
+    if (new_state != kDeviceStateIdle) {
+        StandbyPage::GetInstance().Hide();
+    }
+
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
@@ -1053,6 +1063,7 @@ void Application::HandleStateChangedEvent() {
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
                     "neutral");  // Then set emotion (wechat mode checks child count)
+                StandbyPage::GetInstance().Show();
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
