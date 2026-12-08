@@ -1,6 +1,8 @@
 #include "player_page.h"
 
 #include "application.h"
+#include "board.h"
+#include "display.h"
 #include "music_player.h"
 #include "standby_page.h"
 
@@ -68,6 +70,13 @@ void PlayerPage::EnsureCreated() {
     if (created_) {
         return;
     }
+    // 这个方法会被联网回调（主任务）调用，必得上 LVGL 锁，
+    // 否则和 lvgl_port 的刷屏任务抢对象，迟早花屏或崩。
+    auto display = Board::GetInstance().GetDisplay();
+    if (display == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display);
     CreateUi();
     created_ = true;
 }
@@ -148,6 +157,10 @@ void PlayerPage::TimerCallback(lv_timer_t* timer) {
         self->Hide();
     }
     if (self->visible_) {
+        // 待机页随时可能被状态切换重新顶到最前面，这里每轮把它压下去
+        if (self->root_ != nullptr) {
+            lv_obj_move_foreground(self->root_);
+        }
         self->Apply();
     }
 }
