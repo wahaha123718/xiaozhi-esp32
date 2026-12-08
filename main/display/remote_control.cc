@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "city_table.h"
+#include "music_api.h"
 #include "remote_page.h"
 #include "settings.h"
 #include "standby_page.h"
@@ -190,7 +191,7 @@ void RemoteControl::Start() {
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
     config.server_port = 80;
     config.recv_wait_timeout = 20;  // 传背景图有 153KB，默认 5 秒不够
@@ -243,5 +244,6 @@ void RemoteControl::Start() {
     httpd_register_uri_handler(g_server, &brightness);
     httpd_register_uri_handler(g_server, &bg);
     httpd_register_uri_handler(g_server, &bg_reset);
+    RegisterMusicHandlers(g_server);
     ESP_LOGI(TAG, "http control server ready on port 80");
 }
