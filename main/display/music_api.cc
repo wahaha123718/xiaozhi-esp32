@@ -287,6 +287,22 @@ esp_err_t MusicSourceHandler(httpd_req_t* req) {
     return SendJson(req, "{\"ok\":true}");
 }
 
+esp_err_t MusicProbeHandler(httpd_req_t* req) {
+    // 查 I2S 真实速率：写 1 秒 PCM，看实际花了多少毫秒
+    int rate = 44100;
+    char q[32];
+    if (httpd_req_get_url_query_len(req) > 0 &&
+        httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        std::string query(q);
+        std::string r = FormValue(query, "rate");
+        if (!r.empty()) {
+            rate = std::atoi(r.c_str());
+        }
+    }
+    std::string json = MusicPlayer::GetInstance().ProbeOutput(rate);
+    return SendJson(req, json);
+}
+
 }  // namespace
 
 void RegisterMusicHandlers(httpd_handle_t server) {
@@ -326,6 +342,12 @@ void RegisterMusicHandlers(httpd_handle_t server) {
     source_post.method = HTTP_POST;
     source_post.handler = MusicSourceHandler;
     httpd_register_uri_handler(server, &source_post);
+
+    static httpd_uri_t probe = {};
+    probe.uri = "/api/music/probe";
+    probe.method = HTTP_GET;
+    probe.handler = MusicProbeHandler;
+    httpd_register_uri_handler(server, &probe);
 
     ESP_LOGI(TAG, "music api registered");
 }

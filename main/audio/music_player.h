@@ -44,6 +44,10 @@ public:
     int volume() const { return volume_.load(); }
     void SetVolume(int v);  // 0-100
 
+    // 自检：把喇叭切到 rate，写“1 秒”的 PCM，返回 JSON（实际耗时 / 期望 1000ms）。
+    // 用来确认 I2S 真实帧率对不对：took_ms 若是 500 左右，说明硬件跑的是两倍速。
+    std::string ProbeOutput(int rate);
+
     // 歌词：按 song_id 异步拉（免登录接口，LRC 格式）
     void LoadLyric(const std::string& song_id);
     // 直接给歌词接口地址（遥控页改了音乐源时用这个）

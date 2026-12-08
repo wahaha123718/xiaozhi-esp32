@@ -12,10 +12,12 @@
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -215,6 +217,9 @@ void MusicPlayer::PlayLoop(std::string url) {
     uint8_t* in_buf = nullptr;
     uint8_t* out_buf = nullptr;
     int original_rate = codec->output_sample_rate();
+    // 钉住喇叭输出：AudioService 空闲时每秒会 EnableOutput(false) 一次，
+    // 和前台的播放任务抢同一路 I2S，会打断甚至卡死播放。
+    codec->SetOutputHold(true);
     int applied_rate = original_rate;
     std::vector<int16_t> pcm;
     int decoded_bytes_total = 0;
@@ -495,11 +500,67 @@ void MusicPlayer::PlayLoop(std::string url) {
             ESP_LOGW(TAG, "restore codec rate %d failed", original_rate);
         }
     }
+    codec->SetOutputHold(false);
     stop_requested_.store(false);
     paused_.store(false);
     position_ms_.store(0);
     active_.store(false);
     ESP_LOGI(TAG, "player task exit, heap %u", static_cast<unsigned>(esp_get_free_heap_size()));
+}
+
+std::string MusicPlayer::ProbeOutput(int rate) {
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr || rate <= 0) {
+        return "{\"ok\":false,\"err\":\"no codec\"}";
+    }
+    codec->SetOutputHold(true);
+    if (!codec->output_enabled()) {
+        codec->EnableOutput(true);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    int before = codec->output_sample_rate();
+    bool sw = codec->SetOutputSampleRate(rate);
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    // 441Hz 正弦、音量压得很低（约 2%），够测时序又不会吵人
+    constexpr int kChunk = 512;
+    std::vector<int16_t> buf(kChunk);
+    int total = rate;  // rate 个单声道样本 = 1 秒
+    int sent = 0;
+    int written = 0;
+    int64_t t0 = esp_timer_get_time();
+    double phase = 0.0;
+    while (sent < total) {
+        int n = total - sent;
+        if (n > kChunk) {
+            n = kChunk;
+        }
+        buf.resize(n);
+        for (int i = 0; i < n; ++i) {
+            buf[i] = static_cast<int16_t>(sin(phase) * 700.0);
+            phase += 2.0 * M_PI * 441.0 / rate;
+            if (phase > 2.0 * M_PI) {
+                phase -= 2.0 * M_PI;
+            }
+        }
+        codec->OutputData(buf);
+        sent += n;
+        ++written;
+    }
+    int took = static_cast<int>((esp_timer_get_time() - t0) / 1000);
+
+    if (before > 0) {
+        codec->SetOutputSampleRate(before);
+    }
+    codec->SetOutputHold(false);
+
+    char out[192];
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"rate\":%d,\"switched\":%s,\"expect_ms\":1000,\"took_ms\":%d,"
+             "\"chunks\":%d,\"ratio\":%.2f}",
+             rate, sw ? "true" : "false", took, written, took / 1000.0);
+    ESP_LOGI(TAG, "probe %s", out);
+    return std::string(out);
 }
 
 void MusicPlayer::LoadLyric(const std::string& song_id) {
