@@ -1,0 +1,504 @@
+#include "music_player.h"
+
+#include "audio_codec.h"
+#include "board.h"
+
+#include <esp_audio_simple_dec.h>
+#include <esp_audio_simple_dec_default.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define TAG "Music"
+
+namespace {
+
+constexpr size_t kInBufSize = 8 * 1024;    // 网络读缓冲
+constexpr size_t kOutBufSize = 16 * 1024;  // 一帧 PCM 输出缓冲
+constexpr int kStackSize = 12 * 1024;
+
+// 歌词里这些是制作名单，不要显示
+const char* kCreditWords[] = {"作词", "作曲", "编曲", "制作", "录音", "混音", "母带", "和声",
+                              "吉他", "贝斯", "鼓",   "监制", "出品", "统筹", "发行"};
+
+bool LooksLikeCredit(const std::string& s) {
+    for (const char* w : kCreditWords) {
+        if (s.find(w) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string Trim(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) {
+        return "";
+    }
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+// 极简 JSON 字符串取值：找到 "key":"..." 并取出转义后的内容
+bool JsonStringValue(const std::string& json, const std::string& key, std::string& out) {
+    std::string needle = "\"" + key + "\":\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    pos += needle.size();
+    std::string result;
+    for (size_t i = pos; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            char n = json[i + 1];
+            if (n == 'n') {
+                result.push_back('\n');
+            } else if (n == 't') {
+                result.push_back('\t');
+            } else if (n == 'r') {
+                result.push_back('\r');
+            } else if (n == 'u') {
+                // \uXXXX：中文歌词里基本用不到，跳过四个 hex
+                i += 4;
+            } else {
+                result.push_back(n);
+            }
+            ++i;
+        } else if (c == '"') {
+            out = result;
+            return true;
+        } else {
+            result.push_back(c);
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+MusicPlayer& MusicPlayer::GetInstance() {
+    static MusicPlayer instance;
+    return instance;
+}
+
+std::string MusicPlayer::title() const {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    return title_;
+}
+
+std::string MusicPlayer::artist() const {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    return artist_;
+}
+
+void MusicPlayer::SetVolume(int v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    volume_.store(v);
+    ESP_LOGI(TAG, "music volume -> %d", v);
+}
+
+bool MusicPlayer::PlayUrl(const std::string& url, const std::string& title,
+                          const std::string& artist, int duration_ms_hint) {
+    if (url.empty()) {
+        return false;
+    }
+    // 先让上一首退出，避免两路同时往喇叭写
+    stop_requested_.store(true);
+    for (int i = 0; i < 60 && active_.load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    stop_requested_.store(false);
+    paused_.store(false);
+    position_ms_.store(0);
+    duration_ms_.store(duration_ms_hint);
+    lyric_index_.store(-1);
+    {
+        std::lock_guard<std::mutex> lock(info_mutex_);
+        title_ = title;
+        artist_ = artist;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        active_.store(true);
+        session_.fetch_add(1);
+    }
+
+    auto* arg = new std::string(url);
+    if (xTaskCreate(PlayTaskEntry, "music_play", kStackSize, arg, 4, nullptr) != pdPASS) {
+        delete arg;
+        active_.store(false);
+        ESP_LOGE(TAG, "create play task failed");
+        return false;
+    }
+    ESP_LOGI(TAG, "play: %s - %s", title.c_str(), artist.c_str());
+    return true;
+}
+
+void MusicPlayer::Stop() {
+    if (!active_.load()) {
+        return;
+    }
+    stop_requested_.store(true);
+    ESP_LOGI(TAG, "stop requested");
+}
+
+void MusicPlayer::TogglePause() {
+    SetPaused(!paused_.load());
+}
+
+void MusicPlayer::SetPaused(bool paused) {
+    if (!active_.load()) {
+        return;
+    }
+    paused_.store(paused);
+    ESP_LOGI(TAG, "%s", paused ? "paused" : "resumed");
+}
+
+void MusicPlayer::PlayTaskEntry(void* arg) {
+    auto* url = static_cast<std::string*>(arg);
+    std::string target = *url;
+    delete url;
+    GetInstance().PlayLoop(target);
+    vTaskDelete(nullptr);
+}
+
+void MusicPlayer::PlayLoop(std::string url) {
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) {
+        ESP_LOGE(TAG, "no audio codec");
+        active_.store(false);
+        return;
+    }
+
+    esp_http_client_handle_t client = nullptr;
+    esp_audio_simple_dec_handle_t dec = nullptr;
+    uint8_t* in_buf = nullptr;
+    uint8_t* out_buf = nullptr;
+    int original_rate = codec->output_sample_rate();
+    int applied_rate = original_rate;
+    std::vector<int16_t> pcm;
+    int decoded_bytes_total = 0;
+    int rate = original_rate > 0 ? original_rate : 16000;
+    int channels = 1;
+
+    do {
+        esp_http_client_config_t cfg = {};
+        cfg.url = url.c_str();
+        cfg.timeout_ms = 12000;
+        cfg.buffer_size = 4096;
+        cfg.keep_alive_enable = false;
+        cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+        client = esp_http_client_init(&cfg);
+        if (client == nullptr) {
+            ESP_LOGE(TAG, "http init failed");
+            break;
+        }
+        esp_http_client_set_header(client, "Referer", "https://music.163.com/");
+        esp_http_client_set_header(client, "Accept", "*/*");
+        if (esp_http_client_open(client, 0) != ESP_OK) {
+            ESP_LOGE(TAG, "http open failed");
+            break;
+        }
+        int64_t content_len = esp_http_client_fetch_headers(client);
+        if (!esp_http_client_is_complete_data_received(client) && content_len <= 0) {
+            ESP_LOGW(TAG, "no content length");
+        }
+
+        esp_audio_simple_dec_register_default();
+        esp_audio_simple_dec_cfg_t dcfg = {};
+        dcfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+        dcfg.dec_cfg = nullptr;
+        dcfg.cfg_size = 0;
+        dcfg.use_frame_dec = false;
+        if (esp_audio_simple_dec_open(&dcfg, &dec) != ESP_AUDIO_ERR_OK) {
+            ESP_LOGE(TAG, "mp3 decoder open failed");
+            break;
+        }
+
+        in_buf = static_cast<uint8_t*>(heap_caps_malloc(kInBufSize, MALLOC_CAP_SPIRAM));
+        out_buf = static_cast<uint8_t*>(heap_caps_malloc(kOutBufSize, MALLOC_CAP_SPIRAM));
+        if (in_buf == nullptr || out_buf == nullptr) {
+            in_buf = in_buf ? in_buf : static_cast<uint8_t*>(heap_caps_malloc(kInBufSize, MALLOC_CAP_8BIT));
+            out_buf = out_buf ? out_buf : static_cast<uint8_t*>(heap_caps_malloc(kOutBufSize, MALLOC_CAP_8BIT));
+        }
+        if (in_buf == nullptr || out_buf == nullptr) {
+            ESP_LOGE(TAG, "no memory for buffers");
+            break;
+        }
+
+        bool rate_switched = false;
+        int eof_guard = 0;
+        while (!stop_requested_.load()) {
+            if (paused_.load()) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+
+            int n = esp_http_client_read(client, reinterpret_cast<char*>(in_buf), kInBufSize);
+            if (n < 0) {
+                ESP_LOGW(TAG, "read error");
+                break;
+            }
+            if (n == 0) {
+                if (esp_http_client_is_complete_data_received(client) || ++eof_guard > 8) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            eof_guard = 0;
+
+            esp_audio_simple_dec_raw_t raw = {};
+            raw.buffer = in_buf;
+            raw.len = static_cast<uint32_t>(n);
+            raw.eos = false;
+
+            int guard = 0;
+            while (raw.len > 0 && !stop_requested_.load() && guard++ < 512) {
+                esp_audio_simple_dec_out_t frame = {};
+                frame.buffer = out_buf;
+                frame.len = kOutBufSize;
+                uint32_t before = raw.len;
+                esp_audio_err_t err = esp_audio_simple_dec_process(dec, &raw, &frame);
+                if (err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                    ESP_LOGW(TAG, "out buffer too small (%u)", frame.needed_size);
+                    break;
+                }
+                if (frame.decoded_size == 0) {
+                    if (raw.len == before) {
+                        break;  // 没吃进去也没吐出东西，防止死循环
+                    }
+                    continue;
+                }
+
+                esp_audio_simple_dec_info_t info = {};
+                if (esp_audio_simple_dec_get_info(dec, &info) == ESP_AUDIO_ERR_OK && info.sample_rate > 0) {
+                    rate = static_cast<int>(info.sample_rate);
+                    channels = info.channel > 0 ? info.channel : 1;
+                }
+                if (!rate_switched) {
+                    if (codec->SetOutputSampleRate(rate)) {
+                        applied_rate = rate;
+                        ESP_LOGI(TAG, "codec rate -> %d Hz, %d ch", rate, channels);
+                    } else {
+                        ESP_LOGW(TAG, "codec rate switch failed, keep %d", applied_rate);
+                    }
+                    rate_switched = true;
+                }
+
+                int samples = static_cast<int>(frame.decoded_size / sizeof(int16_t));
+                const auto* src = reinterpret_cast<const int16_t*>(frame.buffer);
+                if (channels >= 2) {
+                    int frames = samples / 2;
+                    pcm.resize(frames);
+                    for (int i = 0; i < frames; ++i) {
+                        int32_t mix = (static_cast<int32_t>(src[i * 2]) + src[i * 2 + 1]) / 2;
+                        pcm[i] = static_cast<int16_t>(mix);
+                    }
+                    samples = frames;
+                } else {
+                    pcm.assign(src, src + samples);
+                }
+
+                // 软件音量（不动 codec 的 output_volume_，免得把助手音量也改了）
+                int vol = volume_.load();
+                if (vol < 100) {
+                    int32_t factor = (vol * vol * 65536) / 10000;  // 与 codec 的平方曲线一致
+                    for (auto& s : pcm) {
+                        int32_t v = (static_cast<int32_t>(s) * factor) >> 16;
+                        s = static_cast<int16_t>(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+                    }
+                }
+
+                if (stop_requested_.load()) {
+                    break;
+                }
+                codec->OutputData(pcm);
+
+                decoded_bytes_total += samples * static_cast<int>(sizeof(int16_t));
+                if (rate > 0) {
+                    position_ms_.store(decoded_bytes_total / (rate * 2 / 1000));
+                }
+                if (duration_ms_.load() <= 0 && content_len > 0) {
+                    // 没给时长就按 mp3 的 128kbps 粗估一个，够倒计时用
+                    duration_ms_.store(static_cast<int>(content_len * 8 / 128));
+                }
+            }
+        }
+        ESP_LOGI(TAG, "playback ended, consumed %d bytes pcm", decoded_bytes_total);
+    } while (false);
+
+    if (dec != nullptr) {
+        esp_audio_simple_dec_close(dec);
+    }
+    if (in_buf != nullptr) {
+        free(in_buf);
+    }
+    if (out_buf != nullptr) {
+        free(out_buf);
+    }
+    if (client != nullptr) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+    }
+    // 喇叭采样率必须切回助手用的值，否则之后说话音调语速会变
+    if (applied_rate != original_rate && original_rate > 0) {
+        if (!codec->SetOutputSampleRate(original_rate)) {
+            ESP_LOGW(TAG, "restore codec rate %d failed", original_rate);
+        }
+    }
+    stop_requested_.store(false);
+    paused_.store(false);
+    position_ms_.store(0);
+    active_.store(false);
+    ESP_LOGI(TAG, "player task exit, heap %u", static_cast<unsigned>(esp_get_free_heap_size()));
+}
+
+void MusicPlayer::LoadLyric(const std::string& song_id) {
+    ClearLyric();
+    auto* arg = new std::string(song_id);
+    if (xTaskCreate(LyricTaskEntry, "music_lyric", 8 * 1024, arg, 3, nullptr) != pdPASS) {
+        delete arg;
+        ESP_LOGW(TAG, "create lyric task failed");
+    }
+}
+
+void MusicPlayer::ClearLyric() {
+    std::lock_guard<std::mutex> lock(lyric_mutex_);
+    lyric_.clear();
+    lyric_index_.store(-1);
+}
+
+bool MusicPlayer::has_lyric() {
+    std::lock_guard<std::mutex> lock(lyric_mutex_);
+    return !lyric_.empty();
+}
+
+void MusicPlayer::LyricTaskEntry(void* arg) {
+    auto* id = static_cast<std::string*>(arg);
+    std::string song_id = *id;
+    delete id;
+    GetInstance().LyricLoop(song_id);
+    vTaskDelete(nullptr);
+}
+
+void MusicPlayer::LyricLoop(std::string song_id) {
+    std::string url = "https://music.163.com/api/song/lyric?id=" + song_id +
+                      "&lv=1&kv=0&tv=0";
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = 10000;
+    cfg.buffer_size = 2048;
+    cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        return;
+    }
+    esp_http_client_set_header(client, "Referer", "https://music.163.com/");
+
+    std::string body;
+    body.reserve(16384);
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        char buf[1024];
+        int n;
+        while ((n = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
+            body.append(buf, n);
+            if (body.size() > 256 * 1024) {
+                break;
+            }
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (body.empty()) {
+        ESP_LOGW(TAG, "lyric fetch empty");
+        return;
+    }
+    std::string lrc;
+    if (!JsonStringValue(body, "lyric", lrc) || lrc.empty()) {
+        ESP_LOGI(TAG, "no lyric for %s", song_id.c_str());
+        return;
+    }
+
+    std::vector<LyricLine> lines;
+    size_t pos = 0;
+    while (pos < lrc.size()) {
+        size_t nl = lrc.find('\n', pos);
+        std::string line = lrc.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? lrc.size() : nl + 1;
+
+        std::vector<int> stamps;
+        size_t i = 0;
+        while (i < line.size() && line[i] == '[') {
+            int mm = 0, ss = 0, frac = 0;
+            if (sscanf(line.c_str() + i, "[%d:%d.%d]", &mm, &ss, &frac) >= 2) {
+                int ms = mm * 60000 + ss * 1000;
+                // 小数位可能是 .95（两位）也可能是 .950（三位）
+                ms += frac * (frac < 100 ? 10 : 1);
+                stamps.push_back(ms);
+                size_t close = line.find(']', i);
+                if (close == std::string::npos) {
+                    i = line.size();
+                    break;
+                }
+                i = close + 1;
+            } else {
+                break;
+            }
+        }
+        std::string text = Trim(line.substr(i));
+        if (text.empty() || LooksLikeCredit(text) || stamps.empty()) {
+            continue;
+        }
+        for (int ms : stamps) {
+            lines.push_back({ms, text});
+        }
+    }
+
+    if (lines.empty()) {
+        ESP_LOGI(TAG, "lyric parsed empty for %s", song_id.c_str());
+        return;
+    }
+    std::sort(lines.begin(), lines.end(),
+              [](const LyricLine& a, const LyricLine& b) { return a.ms < b.ms; });
+
+    std::lock_guard<std::mutex> lock(lyric_mutex_);
+    lyric_ = std::move(lines);
+    lyric_index_.store(-1);
+    ESP_LOGI(TAG, "lyric loaded: %u lines", static_cast<unsigned>(lyric_.size()));
+}
+
+std::string MusicPlayer::LyricAt(int n) {
+    std::lock_guard<std::mutex> lock(lyric_mutex_);
+    if (lyric_.empty()) {
+        return "";
+    }
+    int now = position_ms_.load();
+    int idx = -1;
+    for (size_t i = 0; i < lyric_.size(); ++i) {
+        if (lyric_[i].ms <= now) {
+            idx = static_cast<int>(i);
+        } else {
+            break;
+        }
+    }
+    lyric_index_.store(idx);
+    int target = idx + n;
+    if (target < 0 || target >= static_cast<int>(lyric_.size())) {
+        return "";
+    }
+    return lyric_[target].text;
+}
