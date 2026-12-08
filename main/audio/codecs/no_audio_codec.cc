@@ -235,18 +235,22 @@ bool NoAudioCodec::SetOutputSampleRate(int sample_rate) {
         .mclk_multiple = I2S_MCLK_MULTIPLE_256,
     };
 
+    // 通道没开的时候 disable 会报 ESP_ERR_INVALID_STATE，这不是错误，直接改时钟就行
+    bool was_enabled = output_enabled_;
     esp_err_t err = i2s_channel_disable(tx_handle_);
-    if (err != ESP_OK) {
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "tx disable failed: %s", esp_err_to_name(err));
         return false;
     }
     err = i2s_channel_reconfig_std_clock(tx_handle_, &clk_cfg);
-    if (err == ESP_OK) {
+    if (err == ESP_OK && was_enabled) {
         err = i2s_channel_enable(tx_handle_);
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "switch to %d Hz failed: %s", sample_rate, esp_err_to_name(err));
-        i2s_channel_enable(tx_handle_);  // 尽量把通道恢复可用
+        if (was_enabled) {
+            i2s_channel_enable(tx_handle_);  // 尽量把通道恢复可用
+        }
         return false;
     }
     output_sample_rate_ = sample_rate;

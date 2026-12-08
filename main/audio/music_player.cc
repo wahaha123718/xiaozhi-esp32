@@ -383,6 +383,11 @@ void MusicPlayer::PlayLoop(std::string url) {
                 channels = info.channel;
             }
             if (!rate_switched) {
+                // 助手闲下来会把喇叭输出关掉，不先打开就改不了采样率，写进去也没声
+                if (!codec->output_enabled()) {
+                    codec->EnableOutput(true);
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                }
                 if (codec->SetOutputSampleRate(rate)) {
                     applied_rate = rate;
                     ESP_LOGI(TAG, "codec rate -> %d Hz, %d ch", rate, channels);
@@ -418,6 +423,12 @@ void MusicPlayer::PlayLoop(std::string url) {
 
             if (stop_requested_.load()) {
                 break;
+            }
+            // 中途被助手关掉输出（比如刚说完话）就自己再打开，否则写不进去还会空转
+            if (!codec->output_enabled()) {
+                codec->EnableOutput(true);
+                codec->SetOutputSampleRate(rate);
+                vTaskDelay(pdMS_TO_TICKS(20));
             }
             codec->OutputData(pcm);
 
