@@ -304,6 +304,7 @@ void MusicPlayer::PlayLoop(std::string url) {
         }
 
         bool rate_switched = false;
+        bool fmt_logged = false;
         uint32_t avail = 0;  // 缓冲里还没被解码器吃掉的字节（一帧可能被 8K 边界切断）
         bool eos = false;
         int eof_guard = 0;
@@ -395,20 +396,51 @@ void MusicPlayer::PlayLoop(std::string url) {
                     ESP_LOGW(TAG, "codec rate switch failed, keep %d", applied_rate);
                 }
                 rate_switched = true;
+            } else if (!fmt_logged) {
+                fmt_logged = true;
+                ESP_LOGI(TAG, "dec: %d Hz %d ch %d bit %d kbps frame %d, decoded %u B",
+                         static_cast<int>(info.sample_rate), static_cast<int>(info.channel),
+                         static_cast<int>(info.bits_per_sample), static_cast<int>(info.bitrate),
+                         static_cast<int>(info.frame_size), static_cast<unsigned>(frame.decoded_size));
             }
 
-            int samples = static_cast<int>(frame.decoded_size / sizeof(int16_t));
-            const auto* src = reinterpret_cast<const int16_t*>(frame.buffer);
-            if (channels >= 2) {
-                int frames = samples / 2;
-                pcm.resize(frames);
-                for (int i = 0; i < frames; ++i) {
-                    int32_t mix = (static_cast<int32_t>(src[i * 2]) + src[i * 2 + 1]) / 2;
-                    pcm[i] = static_cast<int16_t>(mix);
+            // 解码器可能吐 16 位也可能吐 32 位 PCM，按实际位深取，不然声音会快一倍还发破。
+            // 声道不迷信 info.channel（各版本含义不一致），直接按“一帧采样点数”判断：
+            // MP3 一帧最多 1152 个采样（MPEG2 是 576），解出超过 1500 就说明是双声道交错。
+            int bps = info.bits_per_sample > 0 ? static_cast<int>(info.bits_per_sample) : 16;
+            int bytes_per_sample = bps >= 32 ? 4 : 2;
+            int total = static_cast<int>(frame.decoded_size / bytes_per_sample);
+            bool stereo = total > 1500;
+            int frames = stereo ? total / 2 : total;
+            int samples = frames;
+            pcm.resize(frames);
+            if (bps >= 32) {
+                const auto* src32 = reinterpret_cast<const int32_t*>(frame.buffer);
+                // 32 位 PCM 一般是左对齐（低 16 位是 0），但也可能只有低位是有效数据，
+                // 看一下峰值决定要不要右移，不然会变无声
+                int shift = 16;
+                int32_t peak = 0;
+                int probe = total < 64 ? total : 64;
+                for (int i = 0; i < probe; ++i) {
+                    int32_t a = src32[i] < 0 ? -src32[i] : src32[i];
+                    if (a > peak) {
+                        peak = a;
+                    }
                 }
-                samples = frames;
+                if (peak > 0 && peak < (1 << 14)) {
+                    shift = 0;
+                }
+                for (int i = 0; i < frames; ++i) {
+                    int32_t v = stereo ? (src32[i * 2] + src32[i * 2 + 1]) / 2 : src32[i];
+                    pcm[i] = static_cast<int16_t>(v >> shift);
+                }
             } else {
-                pcm.assign(src, src + samples);
+                const auto* src = reinterpret_cast<const int16_t*>(frame.buffer);
+                for (int i = 0; i < frames; ++i) {
+                    int32_t v = stereo ? (static_cast<int32_t>(src[i * 2]) + src[i * 2 + 1]) / 2
+                                       : src[i];
+                    pcm[i] = static_cast<int16_t>(v);
+                }
             }
 
             // 软件音量（不动 codec 的 output_volume_，免得把助手音量也改了）
