@@ -9,6 +9,7 @@
 #include "mqtt_protocol.h"
 #include "settings.h"
 #include "standby_page.h"
+#include "remote_control.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
@@ -342,6 +343,8 @@ void Application::HandleNetworkConnectedEvent() {
     // 待机页：校时 + 启动天气拉取
     StartTimeSyncOnce();
     StandbyPage::GetInstance().StartWeatherTask();
+    // 手机网页遥控（改城市 / 调亮度）
+    RemoteControl::Start();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
