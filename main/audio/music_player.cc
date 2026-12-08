@@ -35,6 +35,44 @@ constexpr int kStackSize = 12 * 1024;
 const char* kCreditWords[] = {"作词", "作曲", "编曲", "制作", "录音", "混音", "母带", "和声",
                               "吉他", "贝斯", "鼓",   "监制", "出品", "统筹", "发行"};
 
+// 线性插值重采样（单声道）。phase/prev 跨块传递，保证块与块之间不断点。
+void ResampleLinear(const std::vector<int16_t>& in, int in_rate, int out_rate, double& phase,
+                    int16_t& prev, std::vector<int16_t>& out) {
+    out.clear();
+    const int n = static_cast<int>(in.size());
+    if (n <= 0 || in_rate <= 0 || out_rate <= 0) {
+        return;
+    }
+    if (in_rate == out_rate) {
+        out = in;
+        phase = 0.0;
+        prev = in[n - 1];
+        return;
+    }
+    const double step = static_cast<double>(in_rate) / static_cast<double>(out_rate);
+    double pos = phase;
+    if (pos < 0.0) {
+        pos = 0.0;
+    }
+    out.reserve(static_cast<size_t>(n / step) + 2);
+    while (pos < n - 1) {
+        int i = static_cast<int>(pos);
+        if (i < 0) {
+            i = 0;
+        }
+        double t = pos - i;
+        int16_t a = (i == 0) ? prev : in[i - 1];
+        int16_t b = in[i];
+        out.push_back(static_cast<int16_t>(a + (b - a) * t));
+        pos += step;
+    }
+    phase = pos - (n - 1);
+    if (phase < 0.0) {
+        phase = 0.0;
+    }
+    prev = in[n - 1];
+}
+
 bool LooksLikeCredit(const std::string& s) {
     for (const char* w : kCreditWords) {
         if (s.find(w) != std::string::npos) {
@@ -217,11 +255,16 @@ void MusicPlayer::PlayLoop(std::string url) {
     uint8_t* in_buf = nullptr;
     uint8_t* out_buf = nullptr;
     int original_rate = codec->output_sample_rate();
+    // 喇叭的固定输出采样率（这块板是 24k），音乐一律重采样到这个值，
+    // 运行时绝不改 I2S 时钟——改了连助手说话都会变调。
+    int out_rate = original_rate > 0 ? original_rate : 24000;
     // 钉住喇叭输出：AudioService 空闲时每秒会 EnableOutput(false) 一次，
     // 和前台的播放任务抢同一路 I2S，会打断甚至卡死播放。
     codec->SetOutputHold(true);
-    int applied_rate = original_rate;
     std::vector<int16_t> pcm;
+    std::vector<int16_t> rs_buf;
+    double rs_phase = 0.0;
+    int16_t rs_prev = 0;
     int decoded_bytes_total = 0;
     int rate = original_rate > 0 ? original_rate : 16000;
     int channels = 1;
@@ -399,12 +442,11 @@ void MusicPlayer::PlayLoop(std::string url) {
                     codec->EnableOutput(true);
                     vTaskDelay(pdMS_TO_TICKS(30));
                 }
-                if (codec->SetOutputSampleRate(rate)) {
-                    applied_rate = rate;
-                    ESP_LOGI(TAG, "codec rate -> %d Hz, %d ch", rate, channels);
-                } else {
-                    ESP_LOGW(TAG, "codec rate switch failed, keep %d", applied_rate);
-                }
+                // 不再动 I2S 采样率！这块板喇叭固定 24k（助手 TTS 由 audio_service
+                // 重采样到 24k 送进来）。运行时改时钟会把助手的声音一起带坏，
+                // 实测改过之后连“小爱同学”都变调。音乐改用软件重采样到 24k。
+                ESP_LOGI(TAG, "music %d Hz -> speaker %d Hz (resample), %d ch", rate,
+                         out_rate, channels);
                 rate_switched = true;
             } else if (!fmt_logged) {
                 fmt_logged = true;
@@ -453,11 +495,15 @@ void MusicPlayer::PlayLoop(std::string url) {
                 }
             }
 
+            // 重采样到喇叭固定的采样率（24k）。这一段是修“声音快一倍、失真”的关键：
+            // 之前是把 44.1k 的 PCM 直接当 24k 灌进去，等于 1.8 倍速。
+            ResampleLinear(pcm, rate, out_rate, rs_phase, rs_prev, rs_buf);
+
             // 软件音量（不动 codec 的 output_volume_，免得把助手音量也改了）
             int vol = volume_.load();
             if (vol < 100) {
                 int32_t factor = (vol * vol * 65536) / 10000;  // 与 codec 的平方曲线一致
-                for (auto& s : pcm) {
+                for (auto& s : rs_buf) {
                     int32_t v = (static_cast<int32_t>(s) * factor) >> 16;
                     s = static_cast<int16_t>(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
                 }
@@ -469,23 +515,23 @@ void MusicPlayer::PlayLoop(std::string url) {
             // 中途被助手关掉输出（比如刚说完话）就自己再打开，否则写不进去还会空转
             if (!codec->output_enabled()) {
                 codec->EnableOutput(true);
-                codec->SetOutputSampleRate(rate);
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
-            codec->OutputData(pcm);
+            codec->OutputData(rs_buf);
 
+            samples = static_cast<int>(rs_buf.size());
             diag_samples += samples;
             ++diag_blocks;
             if ((diag_blocks % 100) == 0) {
                 int64_t el = (esp_timer_get_time() - diag_t0) / 1000;
                 if (el > 0) {
                     ESP_LOGI(TAG,
-                             "rate check: %lld samples / %lld ms = %d/s (set %d Hz), block %d frames, %d ch",
+                             "rate check: %lld samples / %lld ms = %d/s (speaker %d Hz), in %d Hz, %d ch",
                              diag_samples, (long long)el,
-                             static_cast<int>(diag_samples * 1000 / el), rate, frames, channels);
+                             static_cast<int>(diag_samples * 1000 / el), out_rate, rate, channels);
                 }
             }
-            decoded_bytes_total += samples * static_cast<int>(sizeof(int16_t));
+            decoded_bytes_total += frames * static_cast<int>(sizeof(int16_t));
             if (rate > 0) {
                 position_ms_.store(decoded_bytes_total / (rate * 2 / 1000));
             }
@@ -510,12 +556,8 @@ void MusicPlayer::PlayLoop(std::string url) {
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
     }
-    // 喇叭采样率必须切回助手用的值，否则之后说话音调语速会变
-    if (applied_rate != original_rate && original_rate > 0) {
-        if (!codec->SetOutputSampleRate(original_rate)) {
-            ESP_LOGW(TAG, "restore codec rate %d failed", original_rate);
-        }
-    }
+    // 采样率全程没动过（音乐是软件重采样到 24k 的），所以这里不用恢复，
+    // 助手说话的采样率配置完全没被碰过——这也是修“小爱同学也变调”的关键。
     codec->SetOutputHold(false);
     stop_requested_.store(false);
     paused_.store(false);
@@ -525,8 +567,11 @@ void MusicPlayer::PlayLoop(std::string url) {
 }
 
 std::string MusicPlayer::ProbeOutput(int rate) {
+    // 注意：这里绝不改采样率。之前 probe 会切 44.1k，测完再切回来，
+    // 结果把助手的 24k 配置带坏（小爱同学说话也变调）。现在只按现状测速。
+    (void)rate;
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
-    if (codec == nullptr || rate <= 0) {
+    if (codec == nullptr) {
         return "{\"ok\":false,\"err\":\"no codec\"}";
     }
     codec->SetOutputHold(true);
@@ -534,16 +579,18 @@ std::string MusicPlayer::ProbeOutput(int rate) {
         codec->EnableOutput(true);
         vTaskDelay(pdMS_TO_TICKS(30));
     }
-    int before = codec->output_sample_rate();
-    bool sw = codec->SetOutputSampleRate(rate);
-    vTaskDelay(pdMS_TO_TICKS(30));
+    int out_rate = codec->output_sample_rate();
+    if (out_rate <= 0) {
+        codec->SetOutputHold(false);
+        return "{\"ok\":false,\"err\":\"no rate\"}";
+    }
 
     // 441Hz 正弦、音量压得很低（约 2%），够测时序又不会吵人
     constexpr int kChunk = 512;
     std::vector<int16_t> buf(kChunk);
-    int total = rate;  // rate 个单声道样本 = 1 秒
+    int total = out_rate;  // out_rate 个单声道样本 = 1 秒
     int sent = 0;
-    int written = 0;
+    int chunks = 0;
     int64_t t0 = esp_timer_get_time();
     double phase = 0.0;
     while (sent < total) {
@@ -554,29 +601,25 @@ std::string MusicPlayer::ProbeOutput(int rate) {
         buf.resize(n);
         for (int i = 0; i < n; ++i) {
             buf[i] = static_cast<int16_t>(sin(phase) * 700.0);
-            phase += 2.0 * M_PI * 441.0 / rate;
+            phase += 2.0 * M_PI * 441.0 / out_rate;
             if (phase > 2.0 * M_PI) {
                 phase -= 2.0 * M_PI;
             }
         }
         codec->OutputData(buf);
         sent += n;
-        ++written;
+        ++chunks;
     }
     int took = static_cast<int>((esp_timer_get_time() - t0) / 1000);
-
-    if (before > 0) {
-        codec->SetOutputSampleRate(before);
-    }
     codec->SetOutputHold(false);
 
-    char out[192];
-    snprintf(out, sizeof(out),
-             "{\"ok\":true,\"rate\":%d,\"switched\":%s,\"expect_ms\":1000,\"took_ms\":%d,"
+    char json[192];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"speaker_hz\":%d,\"expect_ms\":1000,\"took_ms\":%d,"
              "\"chunks\":%d,\"ratio\":%.2f}",
-             rate, sw ? "true" : "false", took, written, took / 1000.0);
-    ESP_LOGI(TAG, "probe %s", out);
-    return std::string(out);
+             out_rate, took, chunks, took / 1000.0);
+    ESP_LOGI(TAG, "probe %s", json);
+    return std::string(json);
 }
 
 void MusicPlayer::LoadLyric(const std::string& song_id) {
