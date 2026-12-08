@@ -245,16 +245,22 @@ bool StandbyPage::FetchWeather(std::string& city, std::string& text, std::string
     if (http == nullptr) {
         return false;
     }
+    http->SetTimeout(10000);
 
+    // 注意：任何返回路径都必须 Close()，否则每 20 分钟漏一个连接，
+    // 跑几个小时后 socket 池耗尽会让设备彻底断网。
     if (auto opened = http->Open("GET", kWeatherUrl); !opened) {
+        http->Close();
         return false;
     }
     auto status = http->GetStatusCode();
     if (!status || *status != 200) {
+        http->Close();
         return false;
     }
 
     std::string body = http->ReadAll();
+    http->Close();
     if (body.empty()) {
         return false;
     }
