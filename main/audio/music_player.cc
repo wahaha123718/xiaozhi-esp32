@@ -2,6 +2,7 @@
 
 #include "application.h"  // GetAudioService()：把 PCM 交给主板输出
 #include "audio_codec.h"
+#include "display/standby_page.h"  // 待机页一行“歌名 · 歌手”
 #include "board.h"
 
 #include <esp_crt_bundle.h>
@@ -355,7 +356,11 @@ void MusicPlayer::PlayTaskEntry(void* arg) {
     auto* url = static_cast<std::string*>(arg);
     std::string target = *url;
     delete url;
+    // 待机页显示“歌名 · 歌手”（不做播放页、不做歌词）
+    StandbyPage::GetInstance().SetNowPlaying(GetInstance().title(), GetInstance().artist());
     GetInstance().PlayLoop(target);
+    // 放完/停了就收起来，别在待机页上留残留
+    StandbyPage::GetInstance().SetNowPlaying("", "");
     vTaskDelete(nullptr);
 }
 

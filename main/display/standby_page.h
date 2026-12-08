@@ -37,8 +37,11 @@ public:
     std::string CityName() const;
 
     // 当前正在用的背景图源（用户自定义优先，否则固件内置那张）。
-    // 播放页要拿同一张当底，这样手机换背景两页一起变。
     const lv_image_dsc_t* BackgroundSrc() const;
+
+    // 正在播放的歌名（放歌时在待机页显示一行“歌名 · 歌手”，停歌自动消失）。
+    // 只更新字符串、不碰控件：真正刷屏在 LVGL 定时器里做，跨任务安全。
+    void SetNowPlaying(const std::string& title, const std::string& artist);
 
 private:
     StandbyPage() = default;
@@ -78,6 +81,7 @@ private:
     lv_obj_t* wind_label_ = nullptr;
     lv_obj_t* air_label_ = nullptr;
     lv_obj_t* divider_ = nullptr;
+    lv_obj_t* song_label_ = nullptr;   // 正在播放：歌名 · 歌手（一行小字）
     lv_timer_t* timer_ = nullptr;
 
     bool visible_ = false;
@@ -94,6 +98,11 @@ private:
     std::string pending_wind_;
     std::string pending_air_;
     bool weather_dirty_ = false;
+
+    // 待显示的“歌名 · 歌手”，由播放任务写入、LVGL 定时器消费
+    mutable std::mutex song_mutex_;
+    std::string song_text_;
+    volatile bool song_dirty_ = false;
 
     // 用户自定义背景：像素放 PSRAM，flash 里存一份，开机读回来
     uint8_t* user_bg_ = nullptr;

@@ -20,6 +20,9 @@
 // 固件内置的中文子集字体（由 lv_font_conv 生成，见 font_simhei_*.c）
 LV_FONT_DECLARE(font_simhei_16);
 LV_FONT_DECLARE(font_simhei_20);
+// 直接借“对话气泡”用的那套内置中文字体来显示歌名：
+// 它就是小爱说话时屏幕上的字，常用汉字都齐，不用另外塞字库。
+LV_FONT_DECLARE(font_noto_sans_basic_16_4);
 // 大号时间用的数字字体（bahnschrift 72，仅含数字与冒号，体积很小）
 LV_FONT_DECLARE(font_time_72);
 
@@ -206,6 +209,15 @@ void StandbyPage::CreateUiLocked() {
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
+    // 正在播放：一行小字“歌名 · 歌手”，没放歌时隐藏。
+    // 不做播放页、不做歌词，就在这一行交代清楚在放什么。
+    song_label_ = MakeLabel(root_, &font_noto_sans_basic_16_4, kColorCity, LV_ALIGN_TOP_MID, 0, 136,
+                            &outline_small);
+    lv_obj_set_width(song_label_, 216);
+    lv_obj_set_style_text_align(song_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(song_label_, LV_LABEL_LONG_DOT);
+    lv_obj_add_flag(song_label_, LV_OBJ_FLAG_HIDDEN);
+
     // 中部：城市 / 天气现象 / 温度区间，三行竖排，全部左对齐
     weather_label_ = MakeLabel(root_, &font_simhei_20, kColorCity, LV_ALIGN_TOP_LEFT, kLeftX, 160,
                                &outline_small);
@@ -314,11 +326,48 @@ void StandbyPage::TimerCallback(lv_timer_t* timer) {
 
     self->ApplyWeatherLocked();
 
+    // 放歌时显示“歌名 · 歌手”，停歌自动隐藏
+    if (self->song_dirty_) {
+        self->song_dirty_ = false;
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lock(self->song_mutex_);
+            text = self->song_text_;
+        }
+        if (self->song_label_ != nullptr) {
+            if (text.empty()) {
+                lv_obj_add_flag(self->song_label_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_label_set_text(self->song_label_, text.c_str());
+                lv_obj_clear_flag(self->song_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
     // 网页传了新背景：在 LVGL 线程里换，避免跨线程操作控件
     if (self->bg_pending_) {
         self->bg_pending_ = false;
         self->ApplyBackgroundSrc();
     }
+}
+
+void StandbyPage::SetNowPlaying(const std::string& title, const std::string& artist) {
+    std::string text;
+    if (!title.empty()) {
+        text = title;
+        if (!artist.empty()) {
+            text += " · ";
+            text += artist;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(song_mutex_);
+        if (song_text_ == text) {
+            return;
+        }
+        song_text_ = text;
+    }
+    song_dirty_ = true;
 }
 
 void StandbyPage::ApplyWeatherLocked() {
