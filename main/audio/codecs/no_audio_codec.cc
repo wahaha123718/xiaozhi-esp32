@@ -106,8 +106,8 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
         .slot_cfg = {
             .data_bit_width = I2S_DATA_BIT_WIDTH_32BIT,
             .slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO,
-            .slot_mode = I2S_SLOT_MODE_MONO,
-            .slot_mask = I2S_STD_SLOT_LEFT,
+            .slot_mode = I2S_SLOT_MODE_STEREO,
+            .slot_mask = I2S_STD_SLOT_BOTH,
             .ws_width = I2S_DATA_BIT_WIDTH_32BIT,
             .ws_pol = false,
             .bit_shift = true,
@@ -141,6 +141,9 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
     std_cfg.gpio_cfg.ws = mic_ws;
     std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
     std_cfg.gpio_cfg.din = mic_din;
+    // 麦克风 INMP441 为单声道，仅接左声道数据线，RX 保持单声道左
+    std_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_MONO;
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
     ESP_LOGI(TAG, "Simplex channels created");
 }
@@ -213,6 +216,42 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
     std_cfg.gpio_cfg.din = mic_din;
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
     ESP_LOGI(TAG, "Simplex channels created");
+}
+
+bool NoAudioCodec::SetOutputSampleRate(int sample_rate) {
+    if (tx_handle_ == nullptr || sample_rate <= 0) {
+        return false;
+    }
+    if (sample_rate == output_sample_rate_) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    i2s_std_clk_config_t clk_cfg = {
+        .sample_rate_hz = (uint32_t)sample_rate,
+        .clk_src = I2S_CLK_SRC_DEFAULT,
+#if SOC_I2S_HW_VERSION_2
+        .ext_clk_freq_hz = 0,
+#endif
+        .mclk_multiple = I2S_MCLK_MULTIPLE_256,
+    };
+
+    esp_err_t err = i2s_channel_disable(tx_handle_);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "tx disable failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = i2s_channel_reconfig_std_clock(tx_handle_, &clk_cfg);
+    if (err == ESP_OK) {
+        err = i2s_channel_enable(tx_handle_);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "switch to %d Hz failed: %s", sample_rate, esp_err_to_name(err));
+        i2s_channel_enable(tx_handle_);  // 尽量把通道恢复可用
+        return false;
+    }
+    output_sample_rate_ = sample_rate;
+    ESP_LOGI(TAG, "output sample rate -> %d Hz", sample_rate);
+    return true;
 }
 
 int NoAudioCodec::Write(const int16_t* data, int samples) {
