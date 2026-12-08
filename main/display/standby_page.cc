@@ -42,7 +42,7 @@ constexpr uint32_t kColorDate = 0xFFD166;     // 暖黄
 constexpr uint32_t kColorTime = 0x6CFFB4;     // 薄荷绿（大号时间）
 constexpr uint32_t kColorTemp = 0xFFB070;     // 橙（温度区间）
 constexpr uint32_t kColorWeather = 0x8FD0FF;  // 淡蓝
-constexpr uint32_t kColorCity = 0xBAC8D8;     // 灰蓝
+constexpr uint32_t kColorCity = 0xE8F2FF;     // 近白（城市名）
 constexpr uint32_t kColorHumidity = 0x7FE0C5; // 青绿
 constexpr uint32_t kColorWind = 0xC9B6FF;     // 淡紫
 constexpr uint32_t kColorAir = 0x9BE36A;      // 草绿
@@ -153,10 +153,12 @@ void StandbyPage::CreateUiLocked() {
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
-    // 中部：城市 + 天气现象一行，温度区间单独一行放在下面
-    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_LEFT, kLeftX,
-                               172, &outline_small);
-    range_label_ = MakeLabel(root_, &font_simhei_20, kColorTemp, LV_ALIGN_TOP_LEFT, kLeftX, 198,
+    // 中部：城市 / 天气现象 / 温度区间，三行竖排，全部左对齐
+    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorCity, LV_ALIGN_TOP_LEFT, kLeftX, 160,
+                               &outline_small);
+    text_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_LEFT, kLeftX, 184,
+                            &outline_small);
+    range_label_ = MakeLabel(root_, &font_simhei_20, kColorTemp, LV_ALIGN_TOP_LEFT, kLeftX, 208,
                              &outline_small);
     lv_label_set_text(range_label_, "--~--度");
 
@@ -166,14 +168,14 @@ void StandbyPage::CreateUiLocked() {
     lv_obj_set_size(divider_, 180, 1);
     lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
-    lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 230);
+    lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 240);
 
     // 下方：湿度 / 风力 / 空气质量，三行统一左对齐（左边一条竖线，跟城市行齐平）
     humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_LEFT, kLeftX,
-                                236, &outline_small);
-    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_LEFT, kLeftX, 258,
+                                246, &outline_small);
+    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_LEFT, kLeftX, 267,
                             &outline_small);
-    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_LEFT, kLeftX, 280,
+    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_LEFT, kLeftX, 288,
                            &outline_small);
 
     timer_ = lv_timer_create(&StandbyPage::TimerCallback, 1000, this);
@@ -271,9 +273,11 @@ void StandbyPage::ApplyWeatherLocked() {
         std::string shown = temp + "°";
         lv_label_set_text(temp_label_, shown.c_str());
     }
-    if (weather_label_ != nullptr && !text.empty()) {
-        std::string line = city.empty() ? text : (city + " " + text);
-        lv_label_set_text(weather_label_, line.c_str());
+    if (weather_label_ != nullptr && !city.empty()) {
+        lv_label_set_text(weather_label_, city.c_str());
+    }
+    if (text_label_ != nullptr && !text.empty()) {
+        lv_label_set_text(text_label_, text.c_str());
     }
     if (range_label_ != nullptr && !range.empty()) {
         lv_label_set_text(range_label_, range.c_str());
