@@ -214,6 +214,13 @@ void StandbyPage::Hide() {
     visible_ = false;
 }
 
+void StandbyPage::OnTimeSynced() {
+    if (!time_synced_) {
+        time_synced_ = true;
+        ESP_LOGI(TAG, "sntp synced, clock is now trusted");
+    }
+}
+
 void StandbyPage::TimerCallback(lv_timer_t* timer) {
     if (timer == nullptr) {
         return;
@@ -226,7 +233,10 @@ void StandbyPage::TimerCallback(lv_timer_t* timer) {
     time_t now = time(nullptr);
     struct tm timeinfo;
     localtime_r(&now, &timeinfo);
-    bool time_ok = (timeinfo.tm_year + 1900) >= 2024;
+    // 必须"本次开机后 SNTP 同步成功过"才算有效时间。
+    // 只看年份是不够的：主控复位（非断电）时 RTC 会留着上次的旧时间，
+    // 屏幕上就会显示一个像是真的、其实过期的时间（用户反馈的"开机时间错"）。
+    bool time_ok = self->time_synced_ && (timeinfo.tm_year + 1900) >= 2024;
 
     if (self->time_label_ != nullptr) {
         char buf[32];
