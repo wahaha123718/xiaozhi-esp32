@@ -142,23 +142,23 @@ void StandbyPage::CreateUiLocked() {
     lv_obj_set_pos(bg, 0, 0);
 
     // 上方：日期 -> 大号时间
-    date_label_ = MakeLabel(root_, &font_simhei_20, kColorDate, LV_ALIGN_TOP_MID, 0, 15,
+    date_label_ = MakeLabel(root_, &font_simhei_20, kColorDate, LV_ALIGN_TOP_MID, 0, 26,
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
-    time_label_ = MakeLabel(root_, &font_time_72, kColorTime, LV_ALIGN_TOP_MID, 0, 39,
+    time_label_ = MakeLabel(root_, &font_time_72, kColorTime, LV_ALIGN_TOP_MID, 0, 48,
                             &outline_big);
     lv_label_set_text(time_label_, "--:--");
 
     // 中部：当前温度 / 天气 / 城市
-    temp_label_ = MakeLabel(root_, &lv_font_montserrat_28, kColorTemp, LV_ALIGN_TOP_MID, 0, 131,
+    temp_label_ = MakeLabel(root_, &lv_font_montserrat_28, kColorTemp, LV_ALIGN_TOP_MID, 0, 134,
                             &outline_small);
     lv_label_set_text(temp_label_, "--");
 
-    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_MID, 0, 171,
+    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_MID, 0, 170,
                                &outline_small);
 
-    city_label_ = MakeLabel(root_, &font_simhei_16, kColorCity, LV_ALIGN_TOP_MID, 0, 201,
+    city_label_ = MakeLabel(root_, &font_simhei_16, kColorCity, LV_ALIGN_TOP_MID, 0, 198,
                             &outline_small);
 
     // 分隔线
@@ -167,14 +167,14 @@ void StandbyPage::CreateUiLocked() {
     lv_obj_set_size(divider_, 120, 1);
     lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
-    lv_obj_align(divider_, LV_ALIGN_TOP_MID, 0, 231);
+    lv_obj_align(divider_, LV_ALIGN_TOP_MID, 0, 224);
 
     // 下方：湿度 / 风力 / 空气质量，三行全部居中
-    humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_MID, 0, 237,
+    humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_MID, 0, 230,
                                 &outline_small);
-    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_MID, 0, 261,
+    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_MID, 0, 252,
                             &outline_small);
-    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_MID, 0, 285,
+    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_MID, 0, 276,
                            &outline_small);
 
     timer_ = lv_timer_create(&StandbyPage::TimerCallback, 1000, this);
