@@ -588,8 +588,11 @@ std::string StandbyPage::CityName() const {
     return city_name_;
 }
 
-bool StandbyPage::HttpGet(const std::string& url, std::string& body) {
-    auto network = Board::GetInstance().GetNetwork();
+const lv_image_dsc_t* StandbyPage::BackgroundSrc() const {
+    return user_bg_valid_ ? &user_bg_dsc : &bg_dsc;
+}
+
+bool StandbyPage::HttpGet(const std::string& url, std::string& body) {    auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return false;
     }
