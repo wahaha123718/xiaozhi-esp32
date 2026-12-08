@@ -38,14 +38,14 @@ constexpr int kScreenH = 320;
 constexpr int kLeftX = 30;
 
 // 配色（压在照片上，需要高饱和 + 黑色描边才看得清）
-constexpr uint32_t kColorDate = 0xFFD166;     // 暖黄
-constexpr uint32_t kColorTime = 0x6CFFB4;     // 薄荷绿（大号时间）
-constexpr uint32_t kColorTemp = 0xFFB070;     // 橙（温度区间）
-constexpr uint32_t kColorWeather = 0x8FD0FF;  // 淡蓝
-constexpr uint32_t kColorCity = 0xE8F2FF;     // 近白（城市名）
-constexpr uint32_t kColorHumidity = 0x7FE0C5; // 青绿
-constexpr uint32_t kColorWind = 0xC9B6FF;     // 淡紫
-constexpr uint32_t kColorAir = 0x9BE36A;      // 草绿
+constexpr uint32_t kColorDate = 0x222222;     // 深灰
+constexpr uint32_t kColorTime = 0x121212;     // 近黑（大号时间）
+constexpr uint32_t kColorTemp = 0x121212;     // 近黑（温度区间）
+constexpr uint32_t kColorWeather = 0x1F3A4D;  // 深蓝灰
+constexpr uint32_t kColorCity = 0x121212;     // 近黑（城市名）
+constexpr uint32_t kColorHumidity = 0x0F5B45; // 墨绿
+constexpr uint32_t kColorWind = 0x3A2A5C;     // 深紫
+constexpr uint32_t kColorAir = 0x2E5410;      // 深橄榄
 
 lv_image_dsc_t bg_dsc;
 lv_style_t outline_small;
@@ -86,12 +86,12 @@ void EnsureStyles() {
     }
     lv_style_init(&outline_small);
     lv_style_set_text_outline_stroke_width(&outline_small, 2);
-    lv_style_set_text_outline_stroke_color(&outline_small, lv_color_hex(0x000000));
+    lv_style_set_text_outline_stroke_color(&outline_small, lv_color_hex(0xFFFFFF));
     lv_style_set_text_outline_stroke_opa(&outline_small, LV_OPA_90);
 
     lv_style_init(&outline_big);
     lv_style_set_text_outline_stroke_width(&outline_big, 3);
-    lv_style_set_text_outline_stroke_color(&outline_big, lv_color_hex(0x000000));
+    lv_style_set_text_outline_stroke_color(&outline_big, lv_color_hex(0xFFFFFF));
     lv_style_set_text_outline_stroke_opa(&outline_big, LV_OPA_90);
     styles_ready = true;
 }
@@ -166,8 +166,8 @@ void StandbyPage::CreateUiLocked() {
     divider_ = lv_obj_create(root_);
     lv_obj_remove_style_all(divider_);
     lv_obj_set_size(divider_, 180, 1);
-    lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
+    lv_obj_set_style_bg_color(divider_, lv_color_hex(0x303030), 0);
+    lv_obj_set_style_bg_opa(divider_, LV_OPA_50, 0);
     lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 240);
 
     // 下方：湿度 / 风力 / 空气质量，三行统一左对齐（左边一条竖线，跟城市行齐平）
