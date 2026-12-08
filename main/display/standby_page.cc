@@ -33,11 +33,13 @@ constexpr int kRefreshMinutes = 20;  // 成功后的刷新间隔
 constexpr int kRetryMinutes = 5;     // 失败后的重试间隔
 constexpr int kScreenW = 240;
 constexpr int kScreenH = 320;
+// 下面整块信息统一用的左边距：城市行、分隔线、湿度/风力/空气都从这里起，
+// 左边形成一条竖线，看着整齐（不再各按内容宽度居中）。
+constexpr int kLeftX = 30;
 
 // 配色（压在照片上，需要高饱和 + 黑色描边才看得清）
 constexpr uint32_t kColorDate = 0xFFD166;     // 暖黄
 constexpr uint32_t kColorTime = 0x5FE3FF;     // 亮青（大号时间）
-constexpr uint32_t kColorTemp = 0xFF9E6B;     // 橙
 constexpr uint32_t kColorWeather = 0x8FD0FF;  // 淡蓝
 constexpr uint32_t kColorCity = 0xBAC8D8;     // 灰蓝
 constexpr uint32_t kColorHumidity = 0x7FE0C5; // 青绿
@@ -150,28 +152,24 @@ void StandbyPage::CreateUiLocked() {
                             &outline_small);
     lv_label_set_text(date_label_, "--");
 
-    // 中部：当前温度 / 天气（城市合并进这一行）
-    temp_label_ = MakeLabel(root_, &lv_font_montserrat_28, kColorTemp, LV_ALIGN_TOP_MID, 0, 152,
-                            &outline_small);
-    lv_label_set_text(temp_label_, "--");
-
-    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_MID, 0, 188,
-                               &outline_small);
+    // 中部：城市 + 天气（不再单显当前温度，和下面的区间重复）
+    weather_label_ = MakeLabel(root_, &font_simhei_20, kColorWeather, LV_ALIGN_TOP_LEFT, kLeftX,
+                               176, &outline_small);
 
     // 分隔线
     divider_ = lv_obj_create(root_);
     lv_obj_remove_style_all(divider_);
-    lv_obj_set_size(divider_, 120, 1);
+    lv_obj_set_size(divider_, 180, 1);
     lv_obj_set_style_bg_color(divider_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(divider_, LV_OPA_40, 0);
-    lv_obj_align(divider_, LV_ALIGN_TOP_MID, 0, 222);
+    lv_obj_align(divider_, LV_ALIGN_TOP_LEFT, kLeftX, 210);
 
-    // 下方：湿度 / 风力 / 空气质量，三行全部居中
-    humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_MID, 0, 228,
-                                &outline_small);
-    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_MID, 0, 251,
+    // 下方：湿度 / 风力 / 空气质量，三行统一左对齐（左边一条竖线，跟城市行齐平）
+    humidity_label_ = MakeLabel(root_, &font_simhei_16, kColorHumidity, LV_ALIGN_TOP_LEFT, kLeftX,
+                                216, &outline_small);
+    wind_label_ = MakeLabel(root_, &font_simhei_16, kColorWind, LV_ALIGN_TOP_LEFT, kLeftX, 239,
                             &outline_small);
-    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_MID, 0, 274,
+    air_label_ = MakeLabel(root_, &font_simhei_16, kColorAir, LV_ALIGN_TOP_LEFT, kLeftX, 262,
                            &outline_small);
 
     timer_ = lv_timer_create(&StandbyPage::TimerCallback, 1000, this);
