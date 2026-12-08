@@ -31,12 +31,15 @@ private:
     static void WeatherTaskEntry(void* arg);
     void WeatherLoop();
     bool FetchWeather(std::string& city, std::string& text, std::string& temp,
-                      std::string& humidity, std::string& wind, std::string& air);
+                      std::string& range, std::string& humidity, std::string& wind,
+                      std::string& air);
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* time_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
     lv_obj_t* weather_label_ = nullptr;
+    lv_obj_t* text_label_ = nullptr;
+    lv_obj_t* range_label_ = nullptr;
     lv_obj_t* temp_label_ = nullptr;
     lv_obj_t* city_label_ = nullptr;
     lv_obj_t* humidity_label_ = nullptr;
@@ -52,6 +55,7 @@ private:
     std::string pending_city_;
     std::string pending_text_;
     std::string pending_temp_;
+    std::string pending_range_;
     std::string pending_humidity_;
     std::string pending_wind_;
     std::string pending_air_;
