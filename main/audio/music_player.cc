@@ -4,8 +4,10 @@
 #include "board.h"
 
 #include <esp_crt_bundle.h>
-#include <esp_audio_simple_dec.h>
-#include <esp_audio_simple_dec_default.h>
+// MP3 只能走裸解码器：simple_dec 的默认注册里根本没有 MP3（只有 wav/m4a/ogg/ts），
+// 官方注释也写了“只用 MP3 就直接调 esp_mp3_dec_*，别走通用接口”。
+#include <esp_audio_dec.h>
+#include <esp_mp3_dec.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
@@ -183,7 +185,7 @@ void MusicPlayer::PlayLoop(std::string url) {
     }
 
     esp_http_client_handle_t client = nullptr;
-    esp_audio_simple_dec_handle_t dec = nullptr;
+    void* dec = nullptr;
     uint8_t* in_buf = nullptr;
     uint8_t* out_buf = nullptr;
     int original_rate = codec->output_sample_rate();
@@ -194,42 +196,72 @@ void MusicPlayer::PlayLoop(std::string url) {
     int channels = 1;
 
     do {
-        esp_http_client_config_t cfg = {};
-        cfg.url = url.c_str();
-        cfg.timeout_ms = 12000;
-        cfg.buffer_size = 4096;
-        cfg.keep_alive_enable = false;
-        cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
-        cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        client = esp_http_client_init(&cfg);
-        if (client == nullptr) {
-            ESP_LOGE(TAG, "http init failed");
+        // 网易云外链是 302 跳到 CDN，esp_http_client 的低层 open/read 不会自动跟，
+        // 所以这里自己跟最多 4 跳（Location 可能是 http 的 CDN 地址）。
+        std::string cur = url;
+        bool have_stream = false;
+        int64_t content_len = 0;
+        for (int hop = 0; hop < 4 && !have_stream; ++hop) {
+            if (client != nullptr) {
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                client = nullptr;
+            }
+            esp_http_client_config_t cfg = {};
+            cfg.url = cur.c_str();
+            cfg.timeout_ms = 12000;
+            cfg.buffer_size = 4096;
+            cfg.keep_alive_enable = false;
+            cfg.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            client = esp_http_client_init(&cfg);
+            if (client == nullptr) {
+                ESP_LOGE(TAG, "http init failed");
+                break;
+            }
+            esp_http_client_set_header(client, "Referer", "https://music.163.com/");
+            esp_http_client_set_header(client, "Accept", "*/*");
+            if (esp_http_client_open(client, 0) != ESP_OK) {
+                ESP_LOGE(TAG, "http open failed");
+                break;
+            }
+            content_len = esp_http_client_fetch_headers(client);
+            int status = esp_http_client_get_status_code(client);
+            if (status >= 300 && status < 400) {
+                char* loc = nullptr;
+                if (esp_http_client_get_header(client, "Location", &loc) == ESP_OK && loc != nullptr &&
+                    loc[0] != '\0') {
+                    std::string next(loc);
+                    ESP_LOGI(TAG, "redirect %d -> %s", status, next.c_str());
+                    if (next.rfind("http", 0) == 0) {
+                        cur = next;
+                    } else if (next[0] == '/') {
+                        // 相对地址：拼到原地址的 host 上
+                        size_t p = cur.find("://");
+                        size_t slash = p == std::string::npos ? std::string::npos : cur.find('/', p + 3);
+                        cur = (slash == std::string::npos ? cur : cur.substr(0, slash)) + next;
+                    }
+                    continue;
+                }
+                ESP_LOGW(TAG, "redirect without location, status %d", status);
+                break;
+            }
+            ESP_LOGI(TAG, "stream status %d, content_len %d", status, static_cast<int>(content_len));
+            have_stream = true;
+        }
+        if (!have_stream) {
             break;
         }
-        esp_http_client_set_header(client, "Referer", "https://music.163.com/");
-        esp_http_client_set_header(client, "Accept", "*/*");
-        if (esp_http_client_open(client, 0) != ESP_OK) {
-            ESP_LOGE(TAG, "http open failed");
-            break;
-        }
-        int64_t content_len = esp_http_client_fetch_headers(client);
-        // 关键诊断：外链会 302 跳到 CDN，这里打状态码就知道跳没跳过去
-        ESP_LOGI(TAG, "stream status %d, content_len %d",
-                 esp_http_client_get_status_code(client), static_cast<int>(content_len));
-        if (!esp_http_client_is_complete_data_received(client) && content_len <= 0) {
+        if (content_len <= 0) {
             ESP_LOGW(TAG, "no content length");
         }
 
-        esp_audio_simple_dec_register_default();
-        esp_audio_simple_dec_cfg_t dcfg = {};
-        dcfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
-        dcfg.dec_cfg = nullptr;
-        dcfg.cfg_size = 0;
-        dcfg.use_frame_dec = false;
-        if (esp_audio_simple_dec_open(&dcfg, &dec) != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "mp3 decoder open failed");
+        esp_audio_err_t open_err = esp_mp3_dec_open(nullptr, 0, &dec);
+        if (open_err != ESP_AUDIO_ERR_OK || dec == nullptr) {
+            ESP_LOGE(TAG, "mp3 decoder open failed, err %d", static_cast<int>(open_err));
             break;
         }
+        ESP_LOGI(TAG, "mp3 decoder ready");
 
         in_buf = static_cast<uint8_t*>(heap_caps_malloc(kInBufSize, MALLOC_CAP_SPIRAM));
         out_buf = static_cast<uint8_t*>(heap_caps_malloc(kOutBufSize, MALLOC_CAP_SPIRAM));
@@ -243,109 +275,137 @@ void MusicPlayer::PlayLoop(std::string url) {
         }
 
         bool rate_switched = false;
+        uint32_t avail = 0;  // 缓冲里还没被解码器吃掉的字节（一帧可能被 8K 边界切断）
+        bool eos = false;
         int eof_guard = 0;
+        int stall = 0;
         while (!stop_requested_.load()) {
             if (paused_.load()) {
                 vTaskDelay(pdMS_TO_TICKS(50));
                 continue;
             }
 
-            int n = esp_http_client_read(client, reinterpret_cast<char*>(in_buf), kInBufSize);
-            if (n < 0) {
-                ESP_LOGW(TAG, "read error");
-                break;
-            }
-            if (n == 0) {
-                if (esp_http_client_is_complete_data_received(client) || ++eof_guard > 8) {
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(20));
-                continue;
-            }
-            eof_guard = 0;
-
-            esp_audio_simple_dec_raw_t raw = {};
-            raw.buffer = in_buf;
-            raw.len = static_cast<uint32_t>(n);
-            raw.eos = false;
-
-            int guard = 0;
-            while (raw.len > 0 && !stop_requested_.load() && guard++ < 512) {
-                esp_audio_simple_dec_out_t frame = {};
-                frame.buffer = out_buf;
-                frame.len = kOutBufSize;
-                uint32_t before = raw.len;
-                esp_audio_err_t err = esp_audio_simple_dec_process(dec, &raw, &frame);
-                if (err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-                    ESP_LOGW(TAG, "out buffer too small (%u)", frame.needed_size);
-                    break;
-                }
-                if (frame.decoded_size == 0) {
-                    if (raw.len == before) {
-                        break;  // 没吃进去也没吐出东西，防止死循环
+            // 1) 缓冲没满就继续从网络补数据
+            if (!eos && avail < kInBufSize) {
+                int n = esp_http_client_read(client, reinterpret_cast<char*>(in_buf) + avail,
+                                             static_cast<int>(kInBufSize - avail));
+                if (n > 0) {
+                    avail += static_cast<uint32_t>(n);
+                    eof_guard = 0;
+                } else if (n == 0) {
+                    if (esp_http_client_is_complete_data_received(client) || ++eof_guard > 8) {
+                        eos = true;
+                    } else {
+                        vTaskDelay(pdMS_TO_TICKS(20));
                     }
                     continue;
-                }
-
-                esp_audio_simple_dec_info_t info = {};
-                if (esp_audio_simple_dec_get_info(dec, &info) == ESP_AUDIO_ERR_OK && info.sample_rate > 0) {
-                    rate = static_cast<int>(info.sample_rate);
-                    channels = info.channel > 0 ? info.channel : 1;
-                }
-                if (!rate_switched) {
-                    if (codec->SetOutputSampleRate(rate)) {
-                        applied_rate = rate;
-                        ESP_LOGI(TAG, "codec rate -> %d Hz, %d ch", rate, channels);
-                    } else {
-                        ESP_LOGW(TAG, "codec rate switch failed, keep %d", applied_rate);
-                    }
-                    rate_switched = true;
-                }
-
-                int samples = static_cast<int>(frame.decoded_size / sizeof(int16_t));
-                const auto* src = reinterpret_cast<const int16_t*>(frame.buffer);
-                if (channels >= 2) {
-                    int frames = samples / 2;
-                    pcm.resize(frames);
-                    for (int i = 0; i < frames; ++i) {
-                        int32_t mix = (static_cast<int32_t>(src[i * 2]) + src[i * 2 + 1]) / 2;
-                        pcm[i] = static_cast<int16_t>(mix);
-                    }
-                    samples = frames;
                 } else {
-                    pcm.assign(src, src + samples);
-                }
-
-                // 软件音量（不动 codec 的 output_volume_，免得把助手音量也改了）
-                int vol = volume_.load();
-                if (vol < 100) {
-                    int32_t factor = (vol * vol * 65536) / 10000;  // 与 codec 的平方曲线一致
-                    for (auto& s : pcm) {
-                        int32_t v = (static_cast<int32_t>(s) * factor) >> 16;
-                        s = static_cast<int16_t>(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
-                    }
-                }
-
-                if (stop_requested_.load()) {
+                    ESP_LOGW(TAG, "read error %d", n);
                     break;
                 }
-                codec->OutputData(pcm);
+            }
+            if (avail == 0) {
+                if (eos) {
+                    break;
+                }
+                continue;
+            }
 
-                decoded_bytes_total += samples * static_cast<int>(sizeof(int16_t));
-                if (rate > 0) {
-                    position_ms_.store(decoded_bytes_total / (rate * 2 / 1000));
+            // 2) 解一帧
+            esp_audio_dec_in_raw_t raw = {};
+            raw.buffer = in_buf;
+            raw.len = avail;
+            esp_audio_dec_out_frame_t frame = {};
+            frame.buffer = out_buf;
+            frame.len = kOutBufSize;
+            esp_audio_dec_info_t info = {};
+            esp_audio_err_t err = esp_mp3_dec_decode(dec, &raw, &frame, &info);
+
+            if (err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                ESP_LOGW(TAG, "out buffer too small, need %u", static_cast<unsigned>(frame.needed_size));
+                break;
+            }
+            if (raw.consumed > 0 && raw.consumed <= avail) {
+                memmove(in_buf, in_buf + raw.consumed, avail - raw.consumed);
+                avail -= raw.consumed;
+            }
+            if (err != ESP_AUDIO_ERR_OK || frame.decoded_size == 0) {
+                if (raw.consumed == 0) {
+                    // 数据不够一整帧：要么继续读，要么（缓冲已满时）丢一个字节重新对齐同步字
+                    if (avail >= kInBufSize) {
+                        memmove(in_buf, in_buf + 1, avail - 1);
+                        avail -= 1;
+                    } else if (eos) {
+                        break;
+                    }
+                    if (++stall > 4000) {
+                        ESP_LOGW(TAG, "decode stalled, give up");
+                        break;
+                    }
                 }
-                if (duration_ms_.load() <= 0 && content_len > 0) {
-                    // 没给时长就按 mp3 的 128kbps 粗估一个，够倒计时用
-                    duration_ms_.store(static_cast<int>(content_len * 8 / 128));
+                continue;
+            }
+            stall = 0;
+
+            if (info.sample_rate > 0) {
+                rate = static_cast<int>(info.sample_rate);
+            }
+            if (info.channel > 0) {
+                channels = info.channel;
+            }
+            if (!rate_switched) {
+                if (codec->SetOutputSampleRate(rate)) {
+                    applied_rate = rate;
+                    ESP_LOGI(TAG, "codec rate -> %d Hz, %d ch", rate, channels);
+                } else {
+                    ESP_LOGW(TAG, "codec rate switch failed, keep %d", applied_rate);
                 }
+                rate_switched = true;
+            }
+
+            int samples = static_cast<int>(frame.decoded_size / sizeof(int16_t));
+            const auto* src = reinterpret_cast<const int16_t*>(frame.buffer);
+            if (channels >= 2) {
+                int frames = samples / 2;
+                pcm.resize(frames);
+                for (int i = 0; i < frames; ++i) {
+                    int32_t mix = (static_cast<int32_t>(src[i * 2]) + src[i * 2 + 1]) / 2;
+                    pcm[i] = static_cast<int16_t>(mix);
+                }
+                samples = frames;
+            } else {
+                pcm.assign(src, src + samples);
+            }
+
+            // 软件音量（不动 codec 的 output_volume_，免得把助手音量也改了）
+            int vol = volume_.load();
+            if (vol < 100) {
+                int32_t factor = (vol * vol * 65536) / 10000;  // 与 codec 的平方曲线一致
+                for (auto& s : pcm) {
+                    int32_t v = (static_cast<int32_t>(s) * factor) >> 16;
+                    s = static_cast<int16_t>(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+                }
+            }
+
+            if (stop_requested_.load()) {
+                break;
+            }
+            codec->OutputData(pcm);
+
+            decoded_bytes_total += samples * static_cast<int>(sizeof(int16_t));
+            if (rate > 0) {
+                position_ms_.store(decoded_bytes_total / (rate * 2 / 1000));
+            }
+            if (duration_ms_.load() <= 0 && content_len > 0) {
+                // 没给时长就按 mp3 的 128kbps 粗估一个，够倒计时用
+                duration_ms_.store(static_cast<int>(content_len * 8 / 128));
             }
         }
         ESP_LOGI(TAG, "playback ended, consumed %d bytes pcm", decoded_bytes_total);
     } while (false);
 
     if (dec != nullptr) {
-        esp_audio_simple_dec_close(dec);
+        esp_mp3_dec_close(dec);
     }
     if (in_buf != nullptr) {
         free(in_buf);
