@@ -3,6 +3,7 @@
 #include "board.h"
 #include "display.h"
 #include "http.h"
+#include "settings.h"
 
 #include <cJSON.h>
 #include <esp_log.h>
@@ -27,8 +28,10 @@ extern const uint8_t bg_standby_end[] asm("_binary_bg_standby_bin_end");
 
 namespace {
 
-// 中国天气网镜像（免密钥）。101271204 = 四川内江资中县，改这里即可换城市。
-constexpr const char* kWeatherUrl = "http://t.weather.itboy.net/api/weather/city/101271204";
+// 中国天气网镜像（免密钥）。城市代码存在设置里，默认 101271204 = 四川内江资中县，
+// 可以在手机网页上换，换完写入 NVS，断电不丢。
+constexpr const char* kWeatherHost = "http://t.weather.itboy.net/api/weather/city/";
+constexpr const char* kDefaultCityCode = "101271204";
 constexpr int kRefreshMinutes = 20;  // 成功后的刷新间隔
 constexpr int kRetryMinutes = 5;     // 失败后的重试间隔
 constexpr int kScreenW = 240;
@@ -325,30 +328,106 @@ void StandbyPage::WeatherLoop() {
     // 等网络和 DNS 稳定
     vTaskDelay(pdMS_TO_TICKS(8000));
     while (true) {
+        EnsureCityLoaded();
+        std::string code;
+        {
+            std::lock_guard<std::mutex> lock(city_mutex_);
+            code = city_code_;
+        }
         std::string city, text, temp, range, humidity, wind, air;
-        bool ok = FetchWeather(city, text, temp, range, humidity, wind, air);
+        bool ok = FetchWeather(code, city, text, temp, range, humidity, wind, air);
         if (ok) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending_city_ = city;
-            pending_text_ = text;
-            pending_temp_ = temp;
-            pending_range_ = range;
-            pending_humidity_ = humidity;
-            pending_wind_ = wind;
-            pending_air_ = air;
-            weather_dirty_ = true;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                pending_city_ = city;
+                pending_text_ = text;
+                pending_temp_ = temp;
+                pending_range_ = range;
+                pending_humidity_ = humidity;
+                pending_wind_ = wind;
+                pending_air_ = air;
+                weather_dirty_ = true;
+            }
+            // 城市名以接口返回为准（用户只填了代码）
+            if (!city.empty()) {
+                std::lock_guard<std::mutex> lock(city_mutex_);
+                if (city != city_name_) {
+                    city_name_ = city;
+                    Settings settings("weather", true);
+                    settings.SetString("city_name", city);
+                }
+            }
             ESP_LOGI(TAG, "weather: %s %s %s %s %s %s %s", city.c_str(), text.c_str(),
                      range.c_str(), temp.c_str(), humidity.c_str(), wind.c_str(), air.c_str());
         } else {
             ESP_LOGW(TAG, "weather fetch failed");
         }
-        vTaskDelay(pdMS_TO_TICKS((ok ? kRefreshMinutes : kRetryMinutes) * 60 * 1000));
+
+        // 分段等待：网页上一改城市就立刻跳出重拉，不用等满 20 分钟
+        int seconds = (ok ? kRefreshMinutes : kRetryMinutes) * 60;
+        for (int i = 0; i < seconds; ++i) {
+            if (force_refresh_) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+        force_refresh_ = false;
     }
 }
 
-bool StandbyPage::FetchWeather(std::string& city, std::string& text, std::string& temp,
-                               std::string& range, std::string& humidity, std::string& wind,
-                               std::string& air) {
+void StandbyPage::EnsureCityLoaded() {
+    std::lock_guard<std::mutex> lock(city_mutex_);
+    if (city_loaded_) {
+        return;
+    }
+    Settings settings("weather");
+    std::string code = settings.GetString("city_code", kDefaultCityCode);
+    std::string name = settings.GetString("city_name", "资中县");
+    if (!code.empty()) {
+        city_code_ = code;
+    }
+    if (!name.empty()) {
+        city_name_ = name;
+    }
+    city_loaded_ = true;
+}
+
+void StandbyPage::SetCity(const std::string& code, const std::string& name) {
+    if (code.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(city_mutex_);
+        city_code_ = code;
+        if (!name.empty()) {
+            city_name_ = name;
+        }
+        city_loaded_ = true;
+    }
+    Settings settings("weather", true);
+    settings.SetString("city_code", code);
+    if (!name.empty()) {
+        settings.SetString("city_name", name);
+    }
+    force_refresh_ = true;
+    ESP_LOGI(TAG, "city -> %s (%s)", code.c_str(), name.c_str());
+}
+
+std::string StandbyPage::CityCode() const {
+    const_cast<StandbyPage*>(this)->EnsureCityLoaded();
+    std::lock_guard<std::mutex> lock(city_mutex_);
+    return city_code_;
+}
+
+std::string StandbyPage::CityName() const {
+    const_cast<StandbyPage*>(this)->EnsureCityLoaded();
+    std::lock_guard<std::mutex> lock(city_mutex_);
+    return city_name_;
+}
+
+bool StandbyPage::FetchWeather(const std::string& code, std::string& city, std::string& text,
+                               std::string& temp, std::string& range, std::string& humidity,
+                               std::string& wind, std::string& air) {
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return false;
@@ -359,8 +438,11 @@ bool StandbyPage::FetchWeather(std::string& city, std::string& text, std::string
     }
     http->SetTimeout(10000);
 
+    // 城市代码可以在网页上改，所以 URL 现拼
+    std::string url = std::string(kWeatherHost) + code;
+
     // 注意：任何返回路径都必须 Close()，否则会漏 socket，跑久了设备会断网
-    if (auto opened = http->Open("GET", kWeatherUrl); !opened) {
+    if (auto opened = http->Open("GET", url); !opened) {
         http->Close();
         return false;
     }
