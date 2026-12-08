@@ -46,6 +46,8 @@ public:
 
     // 歌词：按 song_id 异步拉（免登录接口，LRC 格式）
     void LoadLyric(const std::string& song_id);
+    // 直接给歌词接口地址（遥控页改了音乐源时用这个）
+    void LoadLyricUrl(const std::string& url);
     void ClearLyric();
     bool has_lyric();
     // 相对当前进度偏移 n 行的歌词（n = -2..+2），越界返回空串
@@ -58,7 +60,7 @@ private:
     static void PlayTaskEntry(void* arg);
     void PlayLoop(std::string url);
     static void LyricTaskEntry(void* arg);
-    void LyricLoop(std::string song_id);
+    void LyricLoop(std::string url);
 
     std::atomic<bool> active_{false};
     std::atomic<bool> paused_{false};
