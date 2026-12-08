@@ -25,6 +25,9 @@ select{background:#0f1720;color:#e8f1f5;border:1px solid #2c3d4d;padding:0 10px;
 button{background:#2ee6a8;color:#08130f;border:0;font-weight:600;margin-top:12px}
 button:active{background:#26c894}
 button.ghost{background:#22303d;color:#cfe2ee}
+button.ghost.danger{background:#3a2530;color:#ffb4a8}
+input[type=file]{width:100%;font-size:14px;color:#9fb3c4;background:#0f1720;
+  border:1px dashed #2c3d4d;border-radius:11px;padding:12px}
 input[type=range]{width:100%;height:44px;background:transparent;-webkit-appearance:none;margin:0}
 input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#24333f}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:28px;border-radius:50%;
@@ -59,6 +62,14 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;heigh
   <input type="range" id="br" min="10" max="100" step="5">
   <div class="brv"><span>暗</span><span id="brv">75%</span><span>亮</span></div>
   <button onclick="saveBr()">应用亮度</button>
+</div>
+
+<div class="card">
+  <h2>待机背景图</h2>
+  <input type="file" id="bgfile" accept="image/*">
+  <button onclick="uploadBg()">上传并应用</button>
+  <button class="ghost danger" onclick="resetBg()">恢复默认背景</button>
+  <div class="brv" style="margin-top:8px"><span id="bgtip">选一张照片，会自动裁成 240×320</span></div>
 </div>
 
 <div id="msg"></div>
@@ -106,6 +117,47 @@ fetch('/api/state').then(function(r){return r.json()}).then(function(s){
     fillCity();
   });
 });
+function toRgb565(file,cb){
+  var img=new Image(),url=URL.createObjectURL(file);
+  img.onload=function(){
+    var W=240,H=320,cv=document.createElement('canvas');
+    cv.width=W;cv.height=H;
+    var g=cv.getContext('2d');
+    var s=Math.max(W/img.width,H/img.height);   // 等比铺满，多余部分裁掉
+    g.drawImage(img,(W-img.width*s)/2,(H-img.height*s)/2,img.width*s,img.height*s);
+    var d=g.getImageData(0,0,W,H).data,out=new Uint8Array(W*H*2);
+    for(var i=0,j=0;i<d.length;i+=4){
+      var v=((d[i]>>3)<<11)|((d[i+1]>>2)<<5)|(d[i+2]>>3);
+      out[j++]=v&255;out[j++]=v>>8;
+    }
+    URL.revokeObjectURL(url);
+    cb(out);
+  };
+  img.onerror=function(){URL.revokeObjectURL(url);$('bgtip').textContent='这张图片读不出来，换一张'};
+  img.src=url;
+}
+function uploadBg(){
+  var f=$('bgfile').files[0];
+  if(!f){toast('先选一张图片',true);return}
+  $('bgtip').textContent='正在转换…';
+  toRgb565(f,function(bytes){
+    $('bgtip').textContent='上传中，大约 3~8 秒…';
+    fetch('/api/bg',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:bytes})
+      .then(function(r){return r.json()})
+      .then(function(d){
+        if(d.ok){$('bgtip').textContent='已应用，断电重启也还在';toast('背景已换')}
+        else {$('bgtip').textContent='上传失败，换张小一点的图片试试';toast('上传失败',true)}
+      })
+      .catch(function(){$('bgtip').textContent='连不上设备，确认手机和屏幕在同一个 Wi-Fi';toast('连不上设备',true)});
+  });
+}
+function resetBg(){
+  fetch('/api/bg/reset',{method:'POST'})
+    .then(function(r){return r.json()})
+    .then(function(d){ if(d.ok){$('bgtip').textContent='已恢复固件自带的那张背景';toast('已恢复默认')} })
+    .catch(function(){toast('连不上设备',true)});
+}
+
 $('prov').onchange=function(){fillCity()};
 $('city').onchange=function(){fillArea()};
 $('area').onchange=function(){};
