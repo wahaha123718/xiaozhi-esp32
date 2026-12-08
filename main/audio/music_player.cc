@@ -366,8 +366,15 @@ void MusicPlayer::PlayLoop(std::string url) {
 }
 
 void MusicPlayer::LoadLyric(const std::string& song_id) {
+    LoadLyricUrl("https://music.163.com/api/song/lyric?id=" + song_id + "&lv=1&kv=0&tv=0");
+}
+
+void MusicPlayer::LoadLyricUrl(const std::string& url) {
+    if (url.empty()) {
+        return;
+    }
     ClearLyric();
-    auto* arg = new std::string(song_id);
+    auto* arg = new std::string(url);
     if (xTaskCreate(LyricTaskEntry, "music_lyric", 8 * 1024, arg, 3, nullptr) != pdPASS) {
         delete arg;
         ESP_LOGW(TAG, "create lyric task failed");
@@ -386,16 +393,14 @@ bool MusicPlayer::has_lyric() {
 }
 
 void MusicPlayer::LyricTaskEntry(void* arg) {
-    auto* id = static_cast<std::string*>(arg);
-    std::string song_id = *id;
-    delete id;
-    GetInstance().LyricLoop(song_id);
+    auto* url = static_cast<std::string*>(arg);
+    std::string target = *url;
+    delete url;
+    GetInstance().LyricLoop(target);
     vTaskDelete(nullptr);
 }
 
-void MusicPlayer::LyricLoop(std::string song_id) {
-    std::string url = "https://music.163.com/api/song/lyric?id=" + song_id +
-                      "&lv=1&kv=0&tv=0";
+void MusicPlayer::LyricLoop(std::string url) {
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
     cfg.timeout_ms = 10000;
@@ -429,7 +434,7 @@ void MusicPlayer::LyricLoop(std::string song_id) {
     }
     std::string lrc;
     if (!JsonStringValue(body, "lyric", lrc) || lrc.empty()) {
-        ESP_LOGI(TAG, "no lyric for %s", song_id.c_str());
+        ESP_LOGI(TAG, "no lyric for %s", url.c_str());
         return;
     }
 
@@ -469,7 +474,7 @@ void MusicPlayer::LyricLoop(std::string song_id) {
     }
 
     if (lines.empty()) {
-        ESP_LOGI(TAG, "lyric parsed empty for %s", song_id.c_str());
+        ESP_LOGI(TAG, "lyric parsed empty for %s", url.c_str());
         return;
     }
     std::sort(lines.begin(), lines.end(),
