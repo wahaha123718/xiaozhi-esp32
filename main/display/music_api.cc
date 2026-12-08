@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr size_t kMaxBody = 512;
+constexpr size_t kMaxBody = 1024;
 
 // 取歌地址都做成模板，{q} 填搜索词、{id} 填歌曲 ID。
 // 默认是网易云免登录的那套，将来坏了在手机上改这里就行。
@@ -122,7 +122,15 @@ std::string ReadBody(httpd_req_t* req) {
     if (total <= 0) {
         return "";
     }
-    int got = httpd_req_recv(req, buf, total);
+    // httpd_req_recv 一次不一定读满，要循环读，否则长歌名会被截断
+    int got = 0;
+    while (got < total) {
+        int n = httpd_req_recv(req, buf + got, total - got);
+        if (n <= 0) {
+            break;
+        }
+        got += n;
+    }
     if (got <= 0) {
         return "";
     }
