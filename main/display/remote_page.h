@@ -33,6 +33,18 @@ input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:4px;ba
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:28px;border-radius:50%;
   background:#2ee6a8;margin-top:-10px;border:3px solid #0f1720}
 .brv{display:flex;justify-content:space-between;color:#9fb3c4;font-size:13px;margin-top:2px}
+.song{display:flex;justify-content:space-between;gap:10px;padding:11px 12px;border-radius:10px;
+  background:#0f1720;border:1px solid #22303d;margin-bottom:8px;font-size:15px}
+.song:active{background:#1d2a37}
+.song b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.song span{color:#7d92a3;font-size:13px;flex:none}
+.playbar{display:flex;align-items:center;gap:8px;margin-top:6px}
+.playbar button{margin-top:0;height:42px}
+.playbar .mini{flex:1;background:#22303d;color:#cfe2ee;font-size:15px}
+.np{font-size:15px;color:#2ee6a8;margin-bottom:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.np small{color:#7d92a3;font-size:12px;margin-left:6px}
+input[type=text]{width:100%;height:46px;border-radius:11px;background:#0f1720;color:#e8f1f5;
+  border:1px solid #2c3d4d;padding:0 12px;font-size:16px;font-family:inherit}
 #msg{min-height:20px;font-size:14px;color:#2ee6a8;text-align:center;margin-top:4px}
 #msg.err{color:#ff7b72}
 .tip{color:#5f7383;font-size:12px;line-height:1.6;margin-top:18px}
@@ -43,6 +55,33 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;heigh
 <div class="card">
   <h2>当前显示</h2>
   <div class="now" id="now">读取中…</div>
+</div>
+
+<div class="card">
+  <h2>在线音乐</h2>
+  <div class="np" id="np">没在放歌</div>
+  <div class="row" style="margin-top:8px">
+    <input type="text" id="q" placeholder="歌名或歌手，比如 晴天">
+    <button style="flex:0 0 88px;margin-top:0" onclick="searchMusic()">搜索</button>
+  </div>
+  <div id="results" style="margin-top:10px"></div>
+  <div class="playbar">
+    <button class="mini" onclick="prevSong()">上一首</button>
+    <button class="mini" onclick="togglePause()" id="btnPause">暂停</button>
+    <button class="mini" onclick="nextSong()">下一首</button>
+  </div>
+  <input type="range" id="mv" min="0" max="100" step="5">
+  <div class="brv"><span>音量</span><span id="mvv">70%</span><span></span></div>
+  <details style="margin-top:12px">
+    <summary style="color:#7d92a3;font-size:13px">音乐源设置（网易云哪天关了改这里）</summary>
+    <div style="margin-top:10px">
+      <input type="text" id="srcSearch" placeholder="搜索地址">
+      <input type="text" id="srcStream" placeholder="取歌地址" style="margin-top:8px">
+      <input type="text" id="srcLyric" placeholder="歌词地址" style="margin-top:8px">
+      <button class="ghost" onclick="saveSource()">保存地址</button>
+      <div class="brv" style="margin-top:6px"><span>地址里用 {q} 表示歌名、{id} 表示歌曲 ID</span></div>
+    </div>
+  </details>
 </div>
 
 <div class="card">
@@ -157,6 +196,84 @@ function resetBg(){
     .then(function(d){ if(d.ok){$('bgtip').textContent='已恢复固件自带的那张背景';toast('已恢复默认')} })
     .catch(function(){toast('连不上设备',true)});
 }
+
+var list=[],idx=-1,mvT=null;
+function fmt(ms){var t=Math.floor(ms/1000);return Math.floor(t/60)+':'+('0'+(t%60)).slice(-2)}
+function searchMusic(){
+  var q=$('q').value.trim();
+  if(!q){toast('先输歌名或歌手',true);return}
+  $('results').innerHTML='<div class="brv"><span>搜索中…</span></div>';
+  fetch('/api/music/search',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'q='+encodeURIComponent(q)})
+  .then(function(r){return r.json()})
+  .then(function(d){
+    var songs=(d&&d.result&&d.result.songs)||[];
+    if(!songs.length){$('results').innerHTML='<div class="brv"><span>没搜到，换个词试试</span></div>';return}
+    list=songs.map(function(x){
+      return {id:x.id,name:x.name,artist:(x.artists&&x.artists[0]?x.artists[0].name:''),dur:x.duration};
+    });
+    var h='';
+    for(var i=0;i<list.length;i++){
+      h+='<div class="song" onclick="playSong('+i+')"><b>'+esc(list[i].name)+'</b>'
+        +'<span>'+esc(list[i].artist)+'</span></div>';
+    }
+    $('results').innerHTML=h;
+  })
+  .catch(function(){toast('搜歌失败，可能设备连不上网易云',true);
+    $('results').innerHTML='<div class="brv"><span>搜索失败</span></div>'});
+}
+function esc(s){return String(s||'').replace(/[&<>"]/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function playSong(i){
+  if(i<0||i>=list.length)return;
+  idx=i;var s=list[i];
+  fetch('/api/music/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'id='+s.id+'&name='+encodeURIComponent(s.name)+'&artist='+encodeURIComponent(s.artist)+'&dur='+(s.dur||0)})
+  .then(function(r){return r.json()})
+  .then(function(d){ if(d.ok)toast('正在播放：'+s.name); else toast('这首放不出来（可能版权限制）',true) })
+  .catch(function(){toast('连不上设备',true)});
+}
+function nextSong(){ if(idx>=0&&idx+1<list.length)playSong(idx+1); else toast('后面没有了',true) }
+function prevSong(){ if(idx>0)playSong(idx-1); else toast('前面没有了',true) }
+function ctl(a,extra){
+  fetch('/api/music/ctl',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'action='+a+(extra||'')})
+  .then(function(r){return r.json()}).then(function(){pollMusic()})
+  .catch(function(){toast('连不上设备',true)});
+}
+function togglePause(){ ctl(paused?'resume':'pause') }
+var paused=false;
+function pollMusic(){
+  fetch('/api/music/state').then(function(r){return r.json()}).then(function(s){
+    paused=!!s.paused;
+    $('btnPause').textContent=s.paused?'继续':'暂停';
+    if(s.active){
+      $('np').innerHTML=esc(s.title)+'<small>'+esc(s.artist)+'</small>';
+      $('np').title=s.active?fmt(s.pos)+' / '+fmt(s.dur):'';
+    }else{
+      $('np').textContent='没在放歌';
+    }
+    if(s.volume!==undefined&&document.activeElement!==$('mv')){
+      $('mv').value=s.volume;$('mvv').textContent=s.volume+'%';
+    }
+  }).catch(function(){});
+}
+function saveSource(){
+  var b='search='+encodeURIComponent($('srcSearch').value.trim())
+    +'&stream='+encodeURIComponent($('srcStream').value.trim())
+    +'&lyric='+encodeURIComponent($('srcLyric').value.trim());
+  fetch('/api/music/source',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})
+  .then(function(r){return r.json()}).then(function(d){
+    if(d.ok)toast('音乐源已保存'); else toast('保存失败',true)})
+  .catch(function(){toast('连不上设备',true)});
+}
+fetch('/api/music/source').then(function(r){return r.json()}).then(function(d){
+  $('srcSearch').value=d.search||'';$('srcStream').value=d.stream||'';$('srcLyric').value=d.lyric||''
+}).catch(function(){});
+setInterval(pollMusic,2000);pollMusic();
+$('mv').oninput=function(){$('mvv').textContent=this.value+'%'};
+$('mv').onchange=function(){ctl('volume','&v='+this.value)};
+$('q').onkeydown=function(e){if(e.key==='Enter')searchMusic()};
 
 $('prov').onchange=function(){fillCity()};
 $('city').onchange=function(){fillArea()};
