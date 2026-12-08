@@ -6,7 +6,9 @@
 #include "settings.h"
 
 #include <cJSON.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_partition.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <time.h>
@@ -44,6 +46,10 @@ constexpr int kRefreshMinutes = 20;  // 成功后的刷新间隔
 constexpr int kRetryMinutes = 5;     // 失败后的重试间隔
 constexpr int kScreenW = 240;
 constexpr int kScreenH = 320;
+constexpr size_t kBgBytes = static_cast<size_t>(kScreenW) * kScreenH * 2;  // 153600
+constexpr uint32_t kBgMagic = 0x42474231;  // "BGB1"，标记 bg 分区里有有效背景
+// 背景写盘时只擦这么多：4 字节标记 + 像素，够用又不至于擦掉整个分区
+constexpr size_t kBgEraseBytes = ((kBgBytes + 4 + 4095) / 4096) * 4096;
 // 下面整块信息统一用的左边距：城市行、分隔线、湿度/风力/空气都从这里起，
 // 左边形成一条竖线，看着整齐（不再各按内容宽度居中）。
 constexpr int kLeftX = 30;
@@ -185,9 +191,11 @@ void StandbyPage::CreateUiLocked() {
     bg_dsc.data_size = (uint32_t)(bg_standby_end - bg_standby_start);
     bg_dsc.data = bg_standby_start;
 
-    lv_obj_t* bg = lv_image_create(root_);
-    lv_image_set_src(bg, &bg_dsc);
-    lv_obj_set_pos(bg, 0, 0);
+    bg_obj_ = lv_image_create(root_);
+    lv_obj_set_pos(bg_obj_, 0, 0);
+    // 有用户自定义背景就用它，没有就用固件里带的那张
+    LoadUserBackground();
+    ApplyBackgroundSrc();
 
     // 上方：大号时间 -> 日期（日期在时间下面）
     time_label_ = MakeLabel(root_, &font_time_72, kColorTime, LV_ALIGN_TOP_MID, 0, 30,
@@ -305,6 +313,12 @@ void StandbyPage::TimerCallback(lv_timer_t* timer) {
     }
 
     self->ApplyWeatherLocked();
+
+    // 网页传了新背景：在 LVGL 线程里换，避免跨线程操作控件
+    if (self->bg_pending_) {
+        self->bg_pending_ = false;
+        self->ApplyBackgroundSrc();
+    }
 }
 
 void StandbyPage::ApplyWeatherLocked() {
@@ -416,6 +430,112 @@ void StandbyPage::WeatherLoop() {
         }
         force_refresh_ = false;
     }
+}
+
+namespace {
+
+// bg 分区：放用户自定义的背景图（240x320 RGB565，153600 字节 + 4 字节标记）
+const esp_partition_t* FindBgPartition() {
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "bg");
+}
+
+}  // namespace
+
+void StandbyPage::LoadUserBackground() {
+    auto* part = FindBgPartition();
+    if (part == nullptr) {
+        // 老分区表（assets 占满 8M）里没有 bg 分区，直接用固件自带的那张
+        ESP_LOGW(TAG, "no bg partition, built-in background only");
+        return;
+    }
+    uint32_t magic = 0;
+    if (esp_partition_read(part, 0, &magic, sizeof(magic)) != ESP_OK || magic != kBgMagic) {
+        return;  // 从没传过背景，保持内置那张
+    }
+    if (user_bg_ == nullptr) {
+        user_bg_ = static_cast<uint8_t*>(heap_caps_malloc(kBgBytes, MALLOC_CAP_SPIRAM));
+        if (user_bg_ == nullptr) {
+            user_bg_ = static_cast<uint8_t*>(heap_caps_malloc(kBgBytes, MALLOC_CAP_8BIT));
+        }
+        if (user_bg_ == nullptr) {
+            ESP_LOGE(TAG, "no memory for user background");
+            return;
+        }
+    }
+    if (esp_partition_read(part, sizeof(magic), user_bg_, kBgBytes) != ESP_OK) {
+        ESP_LOGE(TAG, "read user background failed");
+        return;
+    }
+    user_bg_valid_ = true;
+    ESP_LOGI(TAG, "user background loaded from flash");
+}
+
+void StandbyPage::ApplyBackgroundSrc() {
+    if (bg_obj_ == nullptr) {
+        return;
+    }
+    if (!user_bg_valid_ || user_bg_ == nullptr) {
+        lv_image_set_src(bg_obj_, &bg_dsc);
+        return;
+    }
+    memset(&user_bg_dsc, 0, sizeof(user_bg_dsc));
+    user_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    user_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    user_bg_dsc.header.w = kScreenW;
+    user_bg_dsc.header.h = kScreenH;
+    user_bg_dsc.header.stride = kScreenW * 2;
+    user_bg_dsc.data_size = kBgBytes;
+    user_bg_dsc.data = user_bg_;
+    lv_image_set_src(bg_obj_, &user_bg_dsc);
+}
+
+bool StandbyPage::SetUserBackground(const uint8_t* rgb565, size_t len) {
+    if (rgb565 == nullptr || len != kBgBytes) {
+        return false;
+    }
+    auto* part = FindBgPartition();
+    if (part == nullptr) {
+        ESP_LOGE(TAG, "no bg partition in current firmware layout");
+        return false;
+    }
+    if (user_bg_ == nullptr) {
+        user_bg_ = static_cast<uint8_t*>(heap_caps_malloc(kBgBytes, MALLOC_CAP_SPIRAM));
+        if (user_bg_ == nullptr) {
+            user_bg_ = static_cast<uint8_t*>(heap_caps_malloc(kBgBytes, MALLOC_CAP_8BIT));
+        }
+        if (user_bg_ == nullptr) {
+            ESP_LOGE(TAG, "no memory for user background");
+            return false;
+        }
+    }
+    memcpy(user_bg_, rgb565, kBgBytes);
+
+    uint32_t magic = kBgMagic;
+    esp_err_t err = esp_partition_erase_range(part, 0, kBgEraseBytes);
+    if (err == ESP_OK) {
+        err = esp_partition_write(part, 0, &magic, sizeof(magic));
+    }
+    if (err == ESP_OK) {
+        err = esp_partition_write(part, sizeof(magic), user_bg_, kBgBytes);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "write background to flash failed: %s", esp_err_to_name(err));
+    }
+    // 内存里的已经换好了，即使落盘失败这次也能看到效果
+    user_bg_valid_ = true;
+    bg_pending_ = true;
+    ESP_LOGI(TAG, "user background applied (%s)", err == ESP_OK ? "saved" : "ram only");
+    return true;
+}
+
+void StandbyPage::ResetUserBackground() {
+    if (auto* part = FindBgPartition()) {
+        // 只擦掉标记所在的第一块扇区，让"有效"标记失效即可
+        esp_partition_erase_range(part, 0, 4096);
+    }
+    user_bg_valid_ = false;
+    bg_pending_ = true;
+    ESP_LOGI(TAG, "user background reset to built-in");
 }
 
 void StandbyPage::EnsureCityLoaded() {
