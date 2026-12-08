@@ -18,6 +18,7 @@ set(SOURCES "audio/audio_codec.cc"
             "display/text_glyph.cc"
             "display/lcd_display.cc"
             "display/standby_page.cc"
+            "display/remote_control.cc"
             "display/font_simhei_16.c"
             "display/font_simhei_20.c"
             "display/font_time_72.c"
@@ -1232,6 +1233,7 @@ idf_component_register(SRCS ${SOURCES}
                         esp_app_format
                         app_update
                         http_parser
+                        esp_http_server
                         spi_flash
                         mbedtls
                         console
