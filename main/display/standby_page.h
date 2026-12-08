@@ -43,6 +43,15 @@ private:
     bool FetchWeather(const std::string& code, std::string& city, std::string& text,
                       std::string& temp, std::string& range, std::string& humidity,
                       std::string& wind, std::string& air);
+    // 主源：中国天气网官方数据（免密钥，需带 Referer）
+    bool FetchOfficial(const std::string& code, std::string& city, std::string& text,
+                       std::string& temp, std::string& range, std::string& humidity,
+                       std::string& wind, std::string& air);
+    // 备用源：第三方镜像
+    bool FetchLegacy(const std::string& code, std::string& city, std::string& text,
+                     std::string& temp, std::string& range, std::string& humidity,
+                     std::string& wind, std::string& air);
+    bool HttpGet(const std::string& url, std::string& body);
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* time_label_ = nullptr;
