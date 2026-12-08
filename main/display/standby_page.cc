@@ -130,7 +130,7 @@ void StandbyPage::TimerCallback(lv_timer_t* timer) {
     if (timer == nullptr) {
         return;
     }
-    auto* self = static_cast<StandbyPage*>(timer->user_data);
+    auto* self = static_cast<StandbyPage*>(lv_timer_get_user_data(timer));
     if (self == nullptr) {
         return;
     }
