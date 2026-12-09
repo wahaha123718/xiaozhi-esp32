@@ -15,7 +15,6 @@ protected:
     virtual int Read(int16_t* dest, int samples) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
-    virtual bool SetOutputSampleRate(int sample_rate) override;
 
 public:
     virtual ~NoAudioCodec();
